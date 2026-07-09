@@ -47,6 +47,7 @@ private enum ProcessKeyboardItem: Equatable {
 struct RootWindowView: View {
     @Environment(\.colorScheme) private var colorScheme
     @AppStorage("menu_visual_style") private var menuVisualStyleRawValue: String = MenuVisualStyle.windowsNT.rawValue
+    @AppStorage("compact_mode") private var compactMode = true
     @StateObject private var monitor = SystemMonitor()
     @StateObject private var newTaskPanelManager = NewTaskPanelManager()
     @StateObject private var networkDetailsPanelManager = NetworkDetailsPanelManager()
@@ -61,7 +62,6 @@ struct RootWindowView: View {
     @State private var cpuGraphMode: CPUGraphMode = .logicalProcessors
     @State private var gpuGraphLayoutMode: GPUGraphLayoutMode = .multiEngine
     @State private var showsKernelTime = false
-    @State private var compactMode = true
     @State private var activeMenu: MenuKind?
     @State private var alwaysOnTop = false
     @State private var hideWhenMinimized = false

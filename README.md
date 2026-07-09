@@ -1,8 +1,8 @@
 # MacOS-TSKMGR
 
-最新版本链接：https://github.com/JOHN-decm/MacOS-TSKMGR/releases/tag/1.1.1
+最新版本链接：http://192.168.1.61:3000/tooktang/MacOS-TSKMGR/releases/tag/1.1.1
 
-Latest Release：https://github.com/JOHN-decm/MacOS-TSKMGR/releases/tag/1.1.1
+Latest Release：http://192.168.1.61:3000/tooktang/MacOS-TSKMGR/releases/tag/1.1.1
 
 ## 免责声明 / Disclaimer
 
@@ -14,9 +14,9 @@ Windows is a registered trademark of Microsoft Corporation.
 
 ## 介绍 / Intro
 
-一个面向 macOS 26 的原生任务管理器项目，界面和交互风格参考 Windows 10 任务管理器，同时尽量保留 macOS 上更底层的实时监控能力。基于 SwiftUI 与 AppKit 的桌面应用，支持 Intel 与 Apple Silicon，并分别提供对应架构的独立 `.app` 打包产物。
+一个面向 macOS 15（Sequoia）及以上的原生任务管理器项目，界面和交互风格参考 Windows 10 任务管理器，同时尽量保留 macOS 上更底层的实时监控能力。基于 SwiftUI 与 AppKit 的桌面应用，支持 Intel 与 Apple Silicon，并分别提供对应架构的独立 `.app` 打包产物。
 
-A native task manager for macOS 26, visually and behaviorally inspired by Windows 10 Task Manager while keeping access to lower-level real-time macOS metrics. It is a SwiftUI + AppKit desktop application with separate standalone `.app` packages for Intel and Apple Silicon.
+A native task manager for macOS 15 (Sequoia) and later, visually and behaviorally inspired by Windows 10 Task Manager while keeping access to lower-level real-time macOS metrics. It is a SwiftUI + AppKit desktop application with separate standalone `.app` packages for Intel and Apple Silicon.
 
 <img src="Assets/Screenshot 2026-06-29 at 11.04.29.png" alt="Screenshot 2026-06-29 at 11.04.29" style="zoom:67%;" />
 
@@ -28,9 +28,9 @@ The goal is not to clone Activity Monitor one-to-one, but to build a macOS utili
 
 ## 系统支持 / System Support
 
-最低支持版本为 macOS 26.0。项目同时考虑 Intel 与 Apple Silicon，两种架构分别构建与分别打包；语言默认按系统首选语言决定，系统为简体中文时使用中文，其他情况下默认显示英文；温度单位默认使用摄氏度，华氏度保留为界面内可手动切换的可选项。
+最低支持版本为 macOS 15.0（Sequoia）。项目同时考虑 Intel 与 Apple Silicon，两种架构分别构建与分别打包；语言默认按系统首选语言决定，系统为简体中文时使用中文，其他情况下默认显示英文；温度单位默认使用摄氏度，华氏度保留为界面内可手动切换的可选项。在 macOS 26 上仍可使用可选的「macOS 26 风格」菜单主题；Metal 4 等新能力会在运行时按系统版本自动启用。
 
-The minimum supported version is macOS 26.0. The project supports both Intel and Apple Silicon, with separate builds and separate packaged apps for each architecture. The UI defaults to Simplified Chinese only when the system preferred language is `zh-Hans`; otherwise it defaults to English. Temperature is shown in Celsius by default, with Fahrenheit available as a manual in-app option.
+The minimum supported version is macOS 15.0 (Sequoia). The project supports both Intel and Apple Silicon, with separate builds and separate packaged apps for each architecture. The UI defaults to Simplified Chinese only when the system preferred language is `zh-Hans`; otherwise it defaults to English. Temperature is shown in Celsius by default, with Fahrenheit available as a manual in-app option. On macOS 26 the optional “macOS 26 Style” menu theme remains available; newer capabilities such as Metal 4 are enabled at runtime when the OS supports them.
 
 <img src="Assets/Screenshot 2026-06-29 at 11.08.23.png" alt="Screenshot 2026-06-29 at 11.08.23" style="zoom:67%;" />
 

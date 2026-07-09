@@ -69,6 +69,8 @@ cat > "$APP_PATH/Contents/Info.plist" <<EOF
   <string>6.0</string>
   <key>CFBundleName</key>
   <string>$APP_NAME</string>
+  <key>CFBundleDisplayName</key>
+  <string>$APP_NAME</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -77,6 +79,8 @@ cat > "$APP_PATH/Contents/Info.plist" <<EOF
   <string>$BUILD_VERSION</string>
   <key>LSMinimumSystemVersion</key>
   <string>$MIN_MACOS</string>
+  <key>LSHasLocalizedDisplayName</key>
+  <true/>
   <key>NSHighResolutionCapable</key>
   <true/>
 </dict>

@@ -2,17 +2,17 @@
 import PackageDescription
 
 // Packaging note for the standalone runtime .app wrapper:
-// The final macOS 26 app bundle must preserve:
+// The final macOS 15+ app bundle must preserve:
 // - AppIcon.icns
 // - Assets.car
 // - CFBundleIconFile = "AppIcon"
 // - CFBundleIconName = "AppIcon"
-// This keeps the newer macOS 26 icon presentation intact when packaging the
+// This keeps the app icon presentation intact when packaging the
 // executable outside the Xcode-generated app bundle.
 enum RuntimeAppPackagingDefaults {
-    static let appName = "MacOSTSKMGR"
+    static let appName = "任务管理器"
     static let bundleIdentifier = "com.linqin.MacOSTSKMGR"
-    static let minimumMacOSVersion = "26.0"
+    static let minimumMacOSVersion = "15.0"
     static let iconBaseName = "AppIcon"
     static let requiresAssetCatalog = true
     static let requiresCFBundleIconName = true
@@ -21,7 +21,7 @@ enum RuntimeAppPackagingDefaults {
 let package = Package(
     name: "MacOSTSKMGR",
     platforms: [
-        .macOS(.v26)
+        .macOS(.v15)
     ],
     products: [
         .executable(name: "MacOSTSKMGR", targets: ["MacOSTSKMGR"])

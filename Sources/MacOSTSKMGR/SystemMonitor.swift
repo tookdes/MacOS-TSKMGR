@@ -235,7 +235,17 @@ private enum IOReportRuntime {
         return unsafeBitCast(raw, to: type)
     }
 
+    typealias CopyChannelsInGroupFn = @convention(c) (
+        CFString?,
+        CFString?,
+        UInt64,
+        UInt64,
+        UInt64
+    ) -> Unmanaged<CFDictionary>?
+
     static let copyAllChannels = load("IOReportCopyAllChannels", as: CopyAllChannelsFn.self)
+    /// Prefer group-scoped channel copy (MenuMeters / mactop style) over full-channel scans.
+    static let copyChannelsInGroup = load("IOReportCopyChannelsInGroup", as: CopyChannelsInGroupFn.self)
     static let createSubscription = load("IOReportCreateSubscription", as: CreateSubscriptionFn.self)
     static let createSamples = load("IOReportCreateSamples", as: CreateSamplesFn.self)
     static let createSamplesDelta = load("IOReportCreateSamplesDelta", as: CreateSamplesDeltaFn.self)
@@ -286,6 +296,8 @@ private struct ANEIOReportMetrics {
 }
 
 private final class ANEIOReportSampler: @unchecked Sendable {
+    private static let channelsKey = "IOReportChannels"
+
     private let subscription: UnsafeRawPointer
     private let channels: CFMutableDictionary
     private let metadata: [ANEIOReportChannelMetadata]
@@ -306,9 +318,7 @@ private final class ANEIOReportSampler: @unchecked Sendable {
             return nil
         }
 
-        guard let channelArray = CFDictionaryGetValue(copiedChannels, unsafeBitCast("IOReportChannels" as CFString, to: UnsafeRawPointer.self))
-            .map({ unsafeBitCast($0, to: CFArray.self) })
-        else {
+        guard let channelArray = Self.channelsArray(from: copiedChannels) else {
             return nil
         }
 
@@ -321,11 +331,11 @@ private final class ANEIOReportSampler: @unchecked Sendable {
             return nil
         }
         var metadata: [ANEIOReportChannelMetadata] = []
-        metadata.reserveCapacity(channelCount)
+        metadata.reserveCapacity(16)
 
         for index in 0..<channelCount {
-            let rawItem = CFArrayGetValueAtIndex(channelArray, index)
-            let item = unsafeBitCast(rawItem, to: CFDictionary.self)
+            guard let rawItem = CFArrayGetValueAtIndex(channelArray, index) else { continue }
+            let item = Unmanaged<CFDictionary>.fromOpaque(rawItem).takeUnretainedValue()
             let group = Self.cfString(channelGetGroup(item)?.takeUnretainedValue())
             let subgroup = Self.cfString(channelGetSubGroup(item)?.takeUnretainedValue())
             let channel = Self.cfString(channelGetChannelName(item)?.takeUnretainedValue())
@@ -343,8 +353,7 @@ private final class ANEIOReportSampler: @unchecked Sendable {
             return nil
         }
 
-        let key = unsafeBitCast("IOReportChannels" as CFString, to: UnsafeRawPointer.self)
-        CFDictionarySetValue(mutableChannels, key, unsafeBitCast(selected, to: UnsafeRawPointer.self))
+        Self.setChannelsArray(selected, on: mutableChannels)
 
         var subscriptionChannels: Unmanaged<CFMutableDictionary>?
         guard let subscription = createSubscription(nil, mutableChannels, &subscriptionChannels, 0, nil) else {
@@ -359,7 +368,7 @@ private final class ANEIOReportSampler: @unchecked Sendable {
     }
 
     deinit {
-        CFReleaseShim(unsafeBitCast(subscription, to: CFTypeRef.self))
+        CFReleaseShim(Unmanaged<CFTypeRef>.fromOpaque(subscription).takeUnretainedValue())
     }
 
     func warmUp() {
@@ -368,13 +377,14 @@ private final class ANEIOReportSampler: @unchecked Sendable {
     }
 
     func sampleMetrics(durationMilliseconds: UInt64, count: Int) -> ANEIOReportMetrics {
+        let empty = ANEIOReportMetrics(activeTimePercent: 0, watts: 0, dataReadBytesPerSecond: 0, dataWriteBytesPerSecond: 0, dataMovementBytesPerSecond: 0)
         let requestedCount = max(1, min(count, 16))
         if previousSample == nil {
             previousSample = rawSample()
         }
 
         guard var previous = previousSample else {
-            return ANEIOReportMetrics(activeTimePercent: 0, watts: 0, dataReadBytesPerSecond: 0, dataWriteBytesPerSecond: 0, dataMovementBytesPerSecond: 0)
+            return empty
         }
         previousSample = nil
         let startedAt = previous.time
@@ -392,7 +402,10 @@ private final class ANEIOReportSampler: @unchecked Sendable {
                 }
             }
 
-            let next = rawSample()
+            guard let next = rawSample() else {
+                previousSample = previous
+                break
+            }
             let elapsedNanoseconds = next.time.uptimeNanoseconds - previous.time.uptimeNanoseconds
             let elapsedMilliseconds = max(UInt64(elapsedNanoseconds / 1_000_000), 1)
 
@@ -414,7 +427,7 @@ private final class ANEIOReportSampler: @unchecked Sendable {
 
         previousSample = previous
         guard !samples.isEmpty else {
-            return ANEIOReportMetrics(activeTimePercent: 0, watts: 0, dataReadBytesPerSecond: 0, dataWriteBytesPerSecond: 0, dataMovementBytesPerSecond: 0)
+            return empty
         }
 
         let totalWatts = samples.reduce(0.0) { $0 + $1.watts }
@@ -432,11 +445,11 @@ private final class ANEIOReportSampler: @unchecked Sendable {
         )
     }
 
-    private func rawSample() -> (sample: CFDictionary, time: DispatchTime) {
+    private func rawSample() -> (sample: CFDictionary, time: DispatchTime)? {
         guard let createSamples = IOReportRuntime.createSamples,
               let sample = createSamples(subscription, channels, nil)?.takeRetainedValue()
         else {
-            fatalError("IOReport runtime became unavailable after sampler initialization")
+            return nil
         }
         return (sample, .now())
     }
@@ -470,21 +483,13 @@ private final class ANEIOReportSampler: @unchecked Sendable {
     }
 
     private static func extractANEMetrics(from sample: CFDictionary, metadata: [ANEIOReportChannelMetadata], durationMilliseconds: UInt64) -> ANEIOReportMetrics {
-        guard durationMilliseconds > 0 else {
-            return ANEIOReportMetrics(activeTimePercent: 0, watts: 0, dataReadBytesPerSecond: 0, dataWriteBytesPerSecond: 0, dataMovementBytesPerSecond: 0)
-        }
-        guard let simpleGetIntegerValue = IOReportRuntime.simpleGetIntegerValue else {
-            return ANEIOReportMetrics(activeTimePercent: 0, watts: 0, dataReadBytesPerSecond: 0, dataWriteBytesPerSecond: 0, dataMovementBytesPerSecond: 0)
-        }
-        guard let rawChannels = CFDictionaryGetValue(sample, unsafeBitCast("IOReportChannels" as CFString, to: UnsafeRawPointer.self)) else {
-            return ANEIOReportMetrics(activeTimePercent: 0, watts: 0, dataReadBytesPerSecond: 0, dataWriteBytesPerSecond: 0, dataMovementBytesPerSecond: 0)
-        }
+        let empty = ANEIOReportMetrics(activeTimePercent: 0, watts: 0, dataReadBytesPerSecond: 0, dataWriteBytesPerSecond: 0, dataMovementBytesPerSecond: 0)
+        guard durationMilliseconds > 0 else { return empty }
+        guard let simpleGetIntegerValue = IOReportRuntime.simpleGetIntegerValue else { return empty }
+        guard let channels = channelsArray(from: sample) else { return empty }
 
-        let channels = unsafeBitCast(rawChannels, to: CFArray.self)
         let count = min(CFArrayGetCount(channels), metadata.count)
-        guard count > 0 else {
-            return ANEIOReportMetrics(activeTimePercent: 0, watts: 0, dataReadBytesPerSecond: 0, dataWriteBytesPerSecond: 0, dataMovementBytesPerSecond: 0)
-        }
+        guard count > 0 else { return empty }
 
         var watts = 0.0
         var activeTimePercent = 0.0
@@ -492,7 +497,8 @@ private final class ANEIOReportSampler: @unchecked Sendable {
         var dataWriteBytesPerSecond: UInt64 = 0
         let seconds = Double(durationMilliseconds) / 1000.0
         for index in 0..<count {
-            let item = unsafeBitCast(CFArrayGetValueAtIndex(channels, index), to: CFDictionary.self)
+            guard let rawItem = CFArrayGetValueAtIndex(channels, index) else { continue }
+            let item = Unmanaged<CFDictionary>.fromOpaque(rawItem).takeUnretainedValue()
             let meta = metadata[index]
             if meta.group == "Energy Model", meta.channel.hasPrefix("ANE") {
                 let energy = Double(simpleGetIntegerValue(item, 0))
@@ -586,9 +592,123 @@ private final class ANEIOReportSampler: @unchecked Sendable {
         return 0
     }
 
+    private static func channelsArray(from dictionary: CFDictionary) -> CFArray? {
+        let nsDictionary = dictionary as NSDictionary
+        guard let value = nsDictionary[channelsKey] else { return nil }
+        let cfValue = value as CFTypeRef
+        guard CFGetTypeID(cfValue) == CFArrayGetTypeID() else { return nil }
+        return (cfValue as! CFArray)
+    }
+
+    private static func setChannelsArray(_ array: CFArray, on dictionary: CFMutableDictionary) {
+        let key = channelsKey as CFString
+        CFDictionarySetValue(
+            dictionary,
+            Unmanaged.passUnretained(key).toOpaque(),
+            Unmanaged.passUnretained(array).toOpaque()
+        )
+    }
+
     private static func cfString(_ value: CFString?) -> String {
         guard let value else { return "" }
         return value as String
+    }
+}
+
+/// Apple Silicon GPU utilization from IOReport performance-state residency (MenuMeters-aligned).
+private final class GPUIOReportSampler: @unchecked Sendable {
+    private let subscription: UnsafeRawPointer
+    private let channels: CFMutableDictionary
+    private var previousSample: CFDictionary?
+
+    init?() {
+        guard IOReportRuntime.isAvailable,
+              let createSubscription = IOReportRuntime.createSubscription,
+              let createSamples = IOReportRuntime.createSamples
+        else {
+            return nil
+        }
+
+        var channelDict: CFMutableDictionary?
+        if let copyInGroup = IOReportRuntime.copyChannelsInGroup,
+           let groupChannels = copyInGroup("GPU Stats" as CFString, nil, 0, 0, 0)?.takeRetainedValue(),
+           let mutable = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, groupChannels)
+        {
+            channelDict = mutable
+        } else if let copyAll = IOReportRuntime.copyAllChannels,
+                  let all = copyAll(0, 0)?.takeRetainedValue(),
+                  let mutable = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, all)
+        {
+            channelDict = mutable
+        }
+        guard let channels = channelDict else { return nil }
+
+        var subscribed: Unmanaged<CFMutableDictionary>?
+        guard let subscription = createSubscription(nil, channels, &subscribed, 0, nil) else {
+            return nil
+        }
+        self.subscription = subscription
+        self.channels = channels
+        self.previousSample = createSamples(subscription, channels, nil)?.takeRetainedValue()
+    }
+
+    deinit {
+        CFReleaseShim(Unmanaged<CFTypeRef>.fromOpaque(subscription).takeUnretainedValue())
+    }
+
+    /// Returns GPU device utilization percent, or nil if unavailable this sample.
+    func sampleUtilizationPercent() -> Double? {
+        guard let createSamples = IOReportRuntime.createSamples,
+              let createDelta = IOReportRuntime.createSamplesDelta,
+              let stateGetCount = IOReportRuntime.stateGetCount,
+              let stateGetName = IOReportRuntime.stateGetNameForIndex,
+              let stateGetResidency = IOReportRuntime.stateGetResidency,
+              let channelGetGroup = IOReportRuntime.channelGetGroup,
+              let channelGetSubGroup = IOReportRuntime.channelGetSubGroup,
+              let channelGetChannelName = IOReportRuntime.channelGetChannelName,
+              let current = createSamples(subscription, channels, nil)?.takeRetainedValue()
+        else {
+            return nil
+        }
+        defer {
+            previousSample = current
+        }
+        guard let previous = previousSample,
+              let delta = createDelta(previous, current, nil)?.takeRetainedValue()
+        else {
+            return nil
+        }
+
+        guard let channelArray = (delta as NSDictionary)["IOReportChannels"] as? NSArray else {
+            return nil
+        }
+        for case let item as NSDictionary in channelArray {
+            let cfItem = item as CFDictionary
+            let group = channelGetGroup(cfItem)?.takeUnretainedValue() as String? ?? ""
+            let subgroup = channelGetSubGroup(cfItem)?.takeUnretainedValue() as String? ?? ""
+            let channel = channelGetChannelName(cfItem)?.takeUnretainedValue() as String? ?? ""
+            guard group == "GPU Stats",
+                  subgroup == "GPU Performance States",
+                  channel == "GPUPH"
+            else {
+                continue
+            }
+            let count = stateGetCount(cfItem)
+            guard count > 0 else { continue }
+            var total: Int64 = 0
+            var active: Int64 = 0
+            for index in 0..<count {
+                let residency = stateGetResidency(cfItem, index)
+                total += residency
+                let name = (stateGetName(cfItem, index)?.takeUnretainedValue() as String? ?? "").uppercased()
+                if name != "OFF", name != "IDLE", name != "DOWN" {
+                    active += residency
+                }
+            }
+            guard total > 0 else { return nil }
+            return min(max(Double(active) / Double(total) * 100, 0), 100)
+        }
+        return nil
     }
 }
 
@@ -616,6 +736,10 @@ final class SystemMonitor: ObservableObject {
     private var timer: Timer?
     private var previousTotalCPUTime: UInt64 = 0
     private var previousIdleCPUTime: UInt64 = 0
+    private var previousCPUUserTicks: UInt32 = 0
+    private var previousCPUSystemTicks: UInt32 = 0
+    private var previousCPUIdleTicks: UInt32 = 0
+    private var previousCPUNiceTicks: UInt32 = 0
     private var previousPerCoreLoads: [[UInt32]] = []
     private var previousProcessCPUTime: [Int32: UInt64] = [:]
     private var previousProcessRUsage: [Int32: (read: UInt64, write: UInt64)] = [:]
@@ -634,6 +758,7 @@ final class SystemMonitor: ObservableObject {
     private var detailedDiskMetadataCache: [String: DiskDetailMetadata] = [:]
     private let iconCache = NSCache<NSString, NSImage>()
     private var aneIOReportSampler: ANEIOReportSampler?
+    private var gpuIOReportSampler: GPUIOReportSampler?
     private var lastSampleDate = Date()
     private let hostPort = mach_host_self()
     private let pageSize: UInt64
@@ -689,6 +814,7 @@ final class SystemMonitor: ObservableObject {
         bootstrapStaticInfo()
         rootWholeDiskID = MonitorProbe.rootWholeDiskIdentifierFromMountedRoot()
         configureANEIOReportIfNeeded()
+        configureGPUIOReportIfNeeded()
     }
 
     func start() {
@@ -712,6 +838,13 @@ final class SystemMonitor: ObservableObject {
         guard aneIOReportSampler == nil else { return }
         aneIOReportSampler = ANEIOReportSampler()
         aneIOReportSampler?.warmUp()
+    }
+
+    private func configureGPUIOReportIfNeeded() {
+        guard gpuIOReportSampler == nil else { return }
+        #if arch(arm64)
+        gpuIOReportSampler = GPUIOReportSampler()
+        #endif
     }
 
     var sidebarItems: [PerfSidebarItem] {
@@ -1047,8 +1180,16 @@ final class SystemMonitor: ObservableObject {
         let language = language
         let cpuArchitecture = cpuArchitecture
         lastGPUProbeDate = now
+        let ioReportUtil = gpuIOReportSampler?.sampleUtilizationPercent()
         gpuProbeTask = Task.detached(priority: .utility) {
-            let nextGPUs = MonitorProbe.collectGPUStates(previous: previousGPUs, language: language, cpuArchitecture: cpuArchitecture)
+            var nextGPUs = MonitorProbe.collectGPUStates(previous: previousGPUs, language: language, cpuArchitecture: cpuArchitecture)
+            // On Apple Silicon, prefer IOReport performance-state residency when available (MenuMeters path).
+            if let ioReportUtil, !nextGPUs.isEmpty {
+                nextGPUs[0].utilizationPercent = ioReportUtil
+                if let previous = previousGPUs.first {
+                    nextGPUs[0].historyOverall = MonitorProbe.shifted(previous.historyOverall, adding: ioReportUtil)
+                }
+            }
             await MainActor.run {
                 self.gpuProbeTask = nil
                 guard !self.isStopping else { return }
@@ -1177,13 +1318,24 @@ final class SystemMonitor: ObservableObject {
         guard kr == KERN_SUCCESS else { return }
 
         let ticks = loadInfo.cpu_ticks
-        let total = UInt64(ticks.0 + ticks.1 + ticks.2 + ticks.3)
-        let idle = UInt64(ticks.2)
-        let deltaTotal = max(total - previousTotalCPUTime, 1)
-        let deltaIdle = idle - previousIdleCPUTime
-        previousTotalCPUTime = total
-        previousIdleCPUTime = idle
+        // natural_t counters can wrap; use wrap-safe 32-bit deltas (aligned with MenuMeters).
+        let user = UInt32(ticks.0)
+        let system = UInt32(ticks.1)
+        let idle = UInt32(ticks.2)
+        let nice = UInt32(ticks.3)
+        let deltaUser = cpuTickDelta(current: user, previous: previousCPUUserTicks)
+        let deltaSystem = cpuTickDelta(current: system, previous: previousCPUSystemTicks)
+        let deltaIdle = cpuTickDelta(current: idle, previous: previousCPUIdleTicks)
+        let deltaNice = cpuTickDelta(current: nice, previous: previousCPUNiceTicks)
+        previousCPUUserTicks = user
+        previousCPUSystemTicks = system
+        previousCPUIdleTicks = idle
+        previousCPUNiceTicks = nice
+        // Keep legacy fields updated for any other readers.
+        previousIdleCPUTime = UInt64(idle)
+        previousTotalCPUTime = UInt64(user) &+ UInt64(system) &+ UInt64(idle) &+ UInt64(nice)
 
+        let deltaTotal = max(deltaUser + deltaSystem + deltaIdle + deltaNice, 1)
         let activePercent = Double(deltaTotal - deltaIdle) / Double(deltaTotal) * 100
         cpu.utilizationPercent = max(0, min(activePercent, 100))
         cpu.speedText = currentPrimaryCPUSpeedText()
@@ -1198,19 +1350,22 @@ final class SystemMonitor: ObservableObject {
             var coreLoads: [[UInt32]] = []
             for core in 0..<Int(processorCount) {
                 let base = core * Int(CPU_STATE_MAX)
-                let user = UInt32(cpuLoadPointer[base + Int(CPU_STATE_USER)])
-                let system = UInt32(cpuLoadPointer[base + Int(CPU_STATE_SYSTEM)])
-                let idleTicks = UInt32(cpuLoadPointer[base + Int(CPU_STATE_IDLE)])
-                let nice = UInt32(cpuLoadPointer[base + Int(CPU_STATE_NICE)])
-                coreLoads.append([user, system, idleTicks, nice])
+                let coreUser = UInt32(bitPattern: Int32(cpuLoadPointer[base + Int(CPU_STATE_USER)]))
+                let coreSystem = UInt32(bitPattern: Int32(cpuLoadPointer[base + Int(CPU_STATE_SYSTEM)]))
+                let coreIdle = UInt32(bitPattern: Int32(cpuLoadPointer[base + Int(CPU_STATE_IDLE)]))
+                let coreNice = UInt32(bitPattern: Int32(cpuLoadPointer[base + Int(CPU_STATE_NICE)]))
+                coreLoads.append([coreUser, coreSystem, coreIdle, coreNice])
             }
 
             if previousPerCoreLoads.count == coreLoads.count {
                 cpu.coreHistories = zip(coreLoads, previousPerCoreLoads).enumerated().map { index, pair in
                     let current = pair.0
                     let previous = pair.1
-                    let totalDelta = zip(current, previous).reduce(UInt32(0)) { $0 + max($1.0 - $1.1, 0) }
-                    let idleDelta = max(current[2] - previous[2], 0)
+                    let userDelta = cpuTickDelta(current: current[0], previous: previous[0])
+                    let systemDelta = cpuTickDelta(current: current[1], previous: previous[1])
+                    let idleDelta = cpuTickDelta(current: current[2], previous: previous[2])
+                    let niceDelta = cpuTickDelta(current: current[3], previous: previous[3])
+                    let totalDelta = userDelta + systemDelta + idleDelta + niceDelta
                     let usage = totalDelta == 0 ? 0 : Double(totalDelta - idleDelta) / Double(totalDelta) * 100
                     let existing = cpu.coreHistories.indices.contains(index) ? cpu.coreHistories[index] : Array(repeating: 0, count: 60)
                     return shifted(existing, adding: usage)
@@ -1228,6 +1383,14 @@ final class SystemMonitor: ObservableObject {
             let coreCount = max(cpu.logicalCores, 1)
             cpu.coreHistories = Array(repeating: cpu.history, count: coreCount)
         }
+    }
+
+    /// Wrap-safe tick delta for natural_t / UInt32 CPU counters (MenuMeters-compatible).
+    private func cpuTickDelta(current: UInt32, previous: UInt32) -> UInt64 {
+        if current >= previous {
+            return UInt64(current - previous)
+        }
+        return UInt64(current) + (UInt64(UInt32.max) - UInt64(previous)) + 1
     }
 
     private func refreshMemory() {
@@ -1673,9 +1836,19 @@ final class SystemMonitor: ObservableObject {
             let readPerSec = UInt64(Double(readDelta) / interval)
             let writePerSec = UInt64(Double(writeDelta) / interval)
             let throughput = readPerSec + writePerSec
-            let activityPercent = min(Double(throughput) / 4_000_000 * 100, 100)
             let totalOps = readOpsDelta + writeOpsDelta
             let totalTime = readTimeDelta + writeTimeDelta
+            // Prefer IO busy time (ns) over a fixed MB/s ceiling — matches real device saturation better.
+            let intervalNs = max(interval, 0.001) * 1_000_000_000
+            let busyPercent = min(Double(totalTime) / intervalNs * 100, 100)
+            let activityPercent: Double = {
+                if totalTime > 0 {
+                    return busyPercent
+                }
+                // Fallback when drivers omit time counters: dynamic throughput ceiling (min 16 MB/s).
+                let ceiling = max(previousStates[item.id]?.transferChartCeilingBytesPerSecond ?? 0, 16 * 1024 * 1024)
+                return min(Double(throughput) / ceiling * 100, 100)
+            }()
             let responseMs = totalOps > 0 ? Double(totalTime) / Double(totalOps) / 1_000_000 : 0
 
             var history = previousStates[item.id]?.activityHistory ?? Array(repeating: 0, count: 60)
@@ -2941,7 +3114,10 @@ extension SystemMonitor {
         let previousCPU = previousProcessCPUTime[pid] ?? totalCPUTime
         let delta = totalCPUTime >= previousCPU ? totalCPUTime - previousCPU : 0
         let logicalCores = max(cpu.logicalCores, 1)
-        var cpuPercent = min(max((Double(delta) / max(refreshSpeed.interval ?? 1.0, 0.5) / 1_000_000_000.0) / Double(logicalCores) * 100, 0), 999)
+        let intervalSeconds = max(refreshSpeed.interval ?? 1.0, 0.5)
+        let cpuSeconds = Double(delta) / 1_000_000_000.0
+        let rawPercent = (cpuSeconds / intervalSeconds / Double(logicalCores)) * 100
+        var cpuPercent = min(max(rawPercent, 0), 999)
         if cpuPercent > 0 && cpuPercent < 0.1 {
             cpuPercent = 0.1
         }
@@ -3315,7 +3491,24 @@ extension SystemMonitor {
             guard !deviceIdentifier.isEmpty else { continue }
 
             let size = (mediaProps["Size"] as? NSNumber)?.uint64Value ?? 0
-            let model = ioRegistryName(media).isEmpty ? deviceIdentifier : ioRegistryName(media)
+            let registryName = ioRegistryName(media)
+            let model = hardwareDiskModelName(
+                mediaProps: mediaProps,
+                registryName: registryName,
+                service: service,
+                media: media,
+                deviceIdentifier: deviceIdentifier
+            )
+            // Hide disk images and APFS synthetic whole-disks (containers). Keep physical hardware.
+            if shouldHideDiskFromListing(
+                mediaProps: mediaProps,
+                model: model,
+                registryName: registryName,
+                service: service,
+                media: media
+            ) {
+                continue
+            }
             let detailedMetadata = detailedDiskMetadataCache[deviceIdentifier]
             let kind = detailedMetadata?.kind ?? {
                 let resolved = diskKindCache[deviceIdentifier] ?? lightweightDiskKind(
@@ -3330,10 +3523,11 @@ extension SystemMonitor {
             let label = detailedMetadata?.subtitle ?? ""
             let available = detailedMetadata?.availableBytes ?? 0
             let isSystemDisk = detailedMetadata?.isSystemDisk ?? (deviceIdentifier == rootWholeDiskID)
+            let title = hardwareDiskDisplayTitle(model: model, deviceIdentifier: deviceIdentifier, index: index)
 
             result.append(DiskMeta(
                 id: deviceIdentifier,
-                title: "Disk \(index) (\(deviceIdentifier))",
+                title: title,
                 subtitle: label,
                 kind: kind,
                 model: model,
@@ -3457,6 +3651,9 @@ extension SystemMonitor {
             guard deviceIdentifier == diskID else { continue }
 
             let model = ioRegistryName(media).isEmpty ? deviceIdentifier : ioRegistryName(media)
+            if isDiskImageMedia(mediaProps: mediaProps, model: model, service: service, media: media) {
+                return nil
+            }
             let kind = resolveDiskKind(
                 deviceIdentifier: deviceIdentifier,
                 mediaProps: mediaProps,
@@ -3533,6 +3730,169 @@ extension SystemMonitor {
             "portable"
         ]
         return externalMarkers.contains { combinedHints.contains($0) }
+    }
+
+    /// Disk Utility "磁盘映像" / virtual disk-image media (and APFS containers stacked on them).
+    private func isDiskImageMedia(
+        mediaProps: [String: Any],
+        model: String,
+        service: io_registry_entry_t,
+        media: io_registry_entry_t
+    ) -> Bool {
+        let registryHints = registryHintStrings(for: service) + registryHintStrings(for: media)
+        let nameHints = [
+            model,
+            ioRegistryName(media),
+            ioRegistryName(service),
+            mediaProps["BSD Name"] as? String ?? "",
+            mediaProps["Content"] as? String ?? ""
+        ]
+        let combined = (nameHints + registryHints)
+            .joined(separator: " ")
+            .lowercased()
+
+        let markers = [
+            "disk image",
+            "diskimage",
+            "apple disk image",
+            "applediskimage",
+            "iodiskimage",
+            "diskimages",
+            "diskimages2",
+            "com.apple.driver.diskimages",
+            "com.apple.diskimages"
+        ]
+        return markers.contains { combined.contains($0) }
+    }
+
+    /// APFS container synthetic whole-disks (disk3, disk5, …) — not physical hardware.
+    private func isAPFSSyntheticMedia(registryName: String, media: io_registry_entry_t) -> Bool {
+        let name = registryName.lowercased()
+        if name == "appleapfsmedia" || name.contains("appleapfsmedia") {
+            return true
+        }
+        var className = [CChar](repeating: 0, count: 128)
+        if IOObjectGetClass(media, &className) == KERN_SUCCESS {
+            let cls = stringFromCBuffer(className).lowercased()
+            if cls.contains("appleapfsmedia") {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func shouldHideDiskFromListing(
+        mediaProps: [String: Any],
+        model: String,
+        registryName: String,
+        service: io_registry_entry_t,
+        media: io_registry_entry_t
+    ) -> Bool {
+        if isDiskImageMedia(mediaProps: mediaProps, model: model, service: service, media: media) {
+            return true
+        }
+        if isAPFSSyntheticMedia(registryName: registryName, media: media) {
+            return true
+        }
+        return false
+    }
+
+    /// Prefer Product / MediaName / cleaned IORegistry name over bare diskN.
+    private func hardwareDiskModelName(
+        mediaProps: [String: Any],
+        registryName: String,
+        service: io_registry_entry_t,
+        media: io_registry_entry_t,
+        deviceIdentifier: String
+    ) -> String {
+        let candidates: [String?] = [
+            mediaProps["MediaName"] as? String,
+            mediaProps["Product Name"] as? String,
+            mediaProps["Product"] as? String,
+            mediaProps["Model Number"] as? String,
+            mediaProps["device-model"] as? String,
+            productNameFromRegistryParents(service),
+            productNameFromRegistryParents(media),
+            cleanedHardwareMediaName(registryName)
+        ]
+        for candidate in candidates {
+            let cleaned = cleanedHardwareMediaName(candidate ?? "")
+            guard !cleaned.isEmpty else { continue }
+            // Skip useless generic labels
+            let lower = cleaned.lowercased()
+            if lower == "media" || lower == "disk image" || lower == deviceIdentifier.lowercased() {
+                continue
+            }
+            return cleaned
+        }
+        if let info = diskutilInfo(deviceIdentifier: deviceIdentifier) {
+            let diskutilCandidates = [
+                info["MediaName"] as? String,
+                info["IORegistryEntryName"] as? String
+            ]
+            for candidate in diskutilCandidates {
+                let cleaned = cleanedHardwareMediaName(candidate ?? "")
+                guard !cleaned.isEmpty else { continue }
+                let lower = cleaned.lowercased()
+                if lower != "disk image" && lower != "appleapfsmedia" {
+                    return cleaned
+                }
+            }
+        }
+        return deviceIdentifier
+    }
+
+    private func hardwareDiskDisplayTitle(model: String, deviceIdentifier: String, index: Int) -> String {
+        let name = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.isEmpty || name == deviceIdentifier {
+            return "Disk \(index) (\(deviceIdentifier))"
+        }
+        // Show hardware name as primary title (Task Manager style device label).
+        return name
+    }
+
+    private func cleanedHardwareMediaName(_ raw: String) -> String {
+        var name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.hasSuffix(" Media") {
+            name = String(name.dropLast(" Media".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if name.hasSuffix(" media") {
+            name = String(name.dropLast(" media".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return name
+    }
+
+    private func productNameFromRegistryParents(_ entry: io_registry_entry_t, maxDepth: Int = 6) -> String? {
+        var current = entry
+        var depth = 0
+        var releaseCurrent = false
+        defer {
+            if releaseCurrent, current != 0 {
+                IOObjectRelease(current)
+            }
+        }
+        while current != 0, depth < maxDepth {
+            let props = registryProperties(current)
+            for key in ["Product Name", "Product", "Model Number", "device-model", "MediaName"] {
+                if let value = props[key] as? String {
+                    let cleaned = cleanedHardwareMediaName(value)
+                    if !cleaned.isEmpty {
+                        return cleaned
+                    }
+                }
+            }
+            var parent: io_registry_entry_t = 0
+            guard IORegistryEntryGetParentEntry(current, kIOServicePlane, &parent) == KERN_SUCCESS, parent != 0 else {
+                break
+            }
+            if releaseCurrent {
+                IOObjectRelease(current)
+            }
+            current = parent
+            releaseCurrent = true
+            depth += 1
+        }
+        return nil
     }
 
     private func registryHintStrings(for entry: io_registry_entry_t, maxDepth: Int = 8) -> [String] {
