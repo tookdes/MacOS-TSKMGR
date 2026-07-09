@@ -61,9 +61,7 @@ struct DetailsPageView: View {
                 }
                 .frame(width: widths.total, height: DetailsColumnLayout.headerHeight, alignment: .leading)
                 .background(AppTheme.tableHeader(colorScheme))
-                .overlay(alignment: .bottom) {
-                    Rectangle().fill(AppTheme.strongSeparator(colorScheme)).frame(height: 1)
-                }
+                .bottomDivider(AppTheme.strongSeparator(colorScheme))
 
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
@@ -138,9 +136,7 @@ struct DetailsPageView: View {
             .frame(width: width, height: DetailsColumnLayout.headerHeight, alignment: .leading)
         }
         .buttonStyle(.plain)
-        .overlay(alignment: .trailing) {
-            Rectangle().fill(AppTheme.separator(colorScheme)).frame(width: 1)
-        }
+        .trailingDivider(AppTheme.separator(colorScheme))
     }
 
     private func nameRowCell(_ row: DetailProcessRowData, width: CGFloat) -> some View {
@@ -154,9 +150,7 @@ struct DetailsPageView: View {
         }
         .padding(.horizontal, 10)
         .frame(width: width, height: DetailsColumnLayout.rowHeight, alignment: .leading)
-        .overlay(alignment: .trailing) {
-            Rectangle().fill(AppTheme.separator(colorScheme)).frame(width: 1)
-        }
+        .trailingDivider(AppTheme.separator(colorScheme))
     }
 
     private func rowCell(_ value: String, width: CGFloat) -> some View {
@@ -166,9 +160,7 @@ struct DetailsPageView: View {
             .padding(.horizontal, 10)
             .frame(width: width, height: DetailsColumnLayout.rowHeight, alignment: .leading)
             .foregroundStyle(AppTheme.primaryText(colorScheme))
-            .overlay(alignment: .trailing) {
-                Rectangle().fill(AppTheme.separator(colorScheme)).frame(width: 1)
-            }
+            .trailingDivider(AppTheme.separator(colorScheme))
     }
 
     private func detailsRowBackground(_ row: DetailProcessRowData, rowIndex: Int) -> Color {

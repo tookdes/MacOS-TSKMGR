@@ -75,9 +75,7 @@ struct AppHistoryPageView: View {
                 }
                 .frame(width: widths.total, height: AppHistoryColumnLayout.headerHeight, alignment: .leading)
                 .background(AppTheme.tableHeader(colorScheme))
-                .overlay(alignment: .bottom) {
-                    Rectangle().fill(AppTheme.strongSeparator(colorScheme)).frame(height: 1)
-                }
+                .bottomDivider(AppTheme.strongSeparator(colorScheme))
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
@@ -159,9 +157,7 @@ struct AppHistoryPageView: View {
             .frame(width: width, height: AppHistoryColumnLayout.headerHeight, alignment: alignLeading ? .leading : .center)
         }
         .buttonStyle(.plain)
-        .overlay(alignment: .trailing) {
-            Rectangle().fill(AppTheme.separator(colorScheme)).frame(width: 1)
-        }
+        .trailingDivider(AppTheme.separator(colorScheme))
     }
 
     private func historyRowCell(_ value: String, width: CGFloat, alignLeading: Bool) -> some View {
@@ -171,9 +167,7 @@ struct AppHistoryPageView: View {
             .padding(.horizontal, 10)
             .frame(width: width, height: AppHistoryColumnLayout.rowHeight, alignment: alignLeading ? .leading : .trailing)
             .foregroundStyle(AppTheme.primaryText(colorScheme))
-            .overlay(alignment: .trailing) {
-                Rectangle().fill(AppTheme.separator(colorScheme)).frame(width: 1)
-            }
+            .trailingDivider(AppTheme.separator(colorScheme))
     }
 
     private func historyNameRowCell(_ row: AppHistoryRowData, width: CGFloat) -> some View {
@@ -187,9 +181,7 @@ struct AppHistoryPageView: View {
         }
         .padding(.horizontal, 10)
         .frame(width: width, height: AppHistoryColumnLayout.rowHeight, alignment: .leading)
-        .overlay(alignment: .trailing) {
-            Rectangle().fill(AppTheme.separator(colorScheme)).frame(width: 1)
-        }
+        .trailingDivider(AppTheme.separator(colorScheme))
     }
 
     private func historyRowBackground(_ row: AppHistoryRowData, rowIndex: Int) -> Color {

@@ -33,6 +33,10 @@ private func IOHIDServiceClientCopyEvent(_ service: UnsafeRawPointer, _ type: In
 @_silgen_name("IOHIDEventGetFloatValue")
 private func IOHIDEventGetFloatValue(_ event: UnsafeMutableRawPointer, _ field: Int64) -> Double
 
+/// Single IOKit main-port entry (macOS 12+ name). Keeps call sites consistent;
+/// the macOS11+ branch used `kIOMasterPortDefault` for older SDKs.
+private let ioMainPort: mach_port_t = kIOMainPortDefault
+
 private struct SMCKeyDataVer {
     var major: UInt8 = 0
     var minor: UInt8 = 0
@@ -82,7 +86,7 @@ private final class SMCReader {
 
     init?() {
         var iterator: io_iterator_t = 0
-        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("AppleSMC"), &iterator) == KERN_SUCCESS else {
+        guard IOServiceGetMatchingServices(ioMainPort, IOServiceMatching("AppleSMC"), &iterator) == KERN_SUCCESS else {
             return nil
         }
         defer { IOObjectRelease(iterator) }
@@ -3465,7 +3469,7 @@ extension SystemMonitor {
 
     func diskMetadata() -> [DiskMeta] {
         var iterator: io_iterator_t = 0
-        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOBlockStorageDriver"), &iterator) == KERN_SUCCESS else {
+        guard IOServiceGetMatchingServices(ioMainPort, IOServiceMatching("IOBlockStorageDriver"), &iterator) == KERN_SUCCESS else {
             return []
         }
         defer { IOObjectRelease(iterator) }
@@ -3631,7 +3635,7 @@ extension SystemMonitor {
 
     private func probeDetailedDiskMetadata(forDiskID diskID: String) -> DiskDetailMetadata? {
         var iterator: io_iterator_t = 0
-        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOBlockStorageDriver"), &iterator) == KERN_SUCCESS else {
+        guard IOServiceGetMatchingServices(ioMainPort, IOServiceMatching("IOBlockStorageDriver"), &iterator) == KERN_SUCCESS else {
             return nil
         }
         defer { IOObjectRelease(iterator) }
@@ -4302,7 +4306,7 @@ extension SystemMonitor {
     }
 
     func detectAppleSiliconFrequencyValue(propertyName: String) -> UInt32? {
-        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceNameMatching("pmgr"))
+        let service = IOServiceGetMatchingService(ioMainPort, IOServiceNameMatching("pmgr"))
         guard service != 0 else {
             return nil
         }
@@ -4432,7 +4436,7 @@ private enum MonitorProbe {
         rootWholeDiskID: String?
     ) -> SystemMonitor.DiskDetailMetadata? {
         var iterator: io_iterator_t = 0
-        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOBlockStorageDriver"), &iterator) == KERN_SUCCESS else {
+        guard IOServiceGetMatchingServices(ioMainPort, IOServiceMatching("IOBlockStorageDriver"), &iterator) == KERN_SUCCESS else {
             return nil
         }
         defer { IOObjectRelease(iterator) }

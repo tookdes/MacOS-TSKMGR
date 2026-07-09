@@ -49,9 +49,7 @@ struct ServicesPageView: View {
                 }
                 .frame(width: widths.total, height: ServicesColumnLayout.headerHeight, alignment: .leading)
                 .background(AppTheme.tableHeader(colorScheme))
-                .overlay(alignment: .bottom) {
-                    Rectangle().fill(AppTheme.strongSeparator(colorScheme)).frame(height: 1)
-                }
+                .bottomDivider(AppTheme.strongSeparator(colorScheme))
 
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
@@ -130,9 +128,7 @@ struct ServicesPageView: View {
             .frame(width: width, height: ServicesColumnLayout.headerHeight, alignment: .leading)
         }
         .buttonStyle(.plain)
-        .overlay(alignment: .trailing) {
-            Rectangle().fill(AppTheme.separator(colorScheme)).frame(width: 1)
-        }
+        .trailingDivider(AppTheme.separator(colorScheme))
     }
 
     private func nameRowCell(_ row: ServiceRowData, width: CGFloat) -> some View {
@@ -146,9 +142,7 @@ struct ServicesPageView: View {
         }
         .padding(.horizontal, 10)
         .frame(width: width, height: ServicesColumnLayout.rowHeight, alignment: .leading)
-        .overlay(alignment: .trailing) {
-            Rectangle().fill(AppTheme.separator(colorScheme)).frame(width: 1)
-        }
+        .trailingDivider(AppTheme.separator(colorScheme))
     }
 
     private func rowCell(_ value: String, width: CGFloat) -> some View {
@@ -159,9 +153,7 @@ struct ServicesPageView: View {
             .padding(.horizontal, 10)
             .frame(width: width, height: ServicesColumnLayout.rowHeight, alignment: .leading)
             .foregroundStyle(AppTheme.primaryText(colorScheme))
-            .overlay(alignment: .trailing) {
-                Rectangle().fill(AppTheme.separator(colorScheme)).frame(width: 1)
-            }
+            .trailingDivider(AppTheme.separator(colorScheme))
     }
 
     private func serviceRowBackground(_ row: ServiceRowData, rowIndex: Int) -> Color {

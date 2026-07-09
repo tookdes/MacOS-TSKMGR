@@ -98,9 +98,7 @@ struct ProcessesPageView: View {
         }
         .frame(height: ProcessColumnLayout.headerHeight)
         .background(AppTheme.tableHeaderStrong(colorScheme))
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(AppTheme.strongSeparator(colorScheme)).frame(height: 1)
-        }
+        .bottomDivider(AppTheme.strongSeparator(colorScheme))
     }
 
     private var percentMemory: Double {
@@ -168,9 +166,7 @@ struct ProcessesPageView: View {
         .onHover { hovering in
             hoveredSortKey = hovering ? sortKey : nil
         }
-        .overlay(alignment: .trailing) {
-            Rectangle().fill(AppTheme.separator(colorScheme)).frame(width: 1)
-        }
+        .trailingDivider(AppTheme.separator(colorScheme))
     }
 
     private func tableMetricHeader(_ value: String, label: String, sortKey: ProcessSortKey, width: CGFloat) -> some View {
@@ -203,9 +199,7 @@ struct ProcessesPageView: View {
         .onHover { hovering in
             hoveredSortKey = hovering ? sortKey : nil
         }
-        .overlay(alignment: .trailing) {
-            Rectangle().fill(AppTheme.separator(colorScheme)).frame(width: 1)
-        }
+        .trailingDivider(AppTheme.separator(colorScheme))
     }
 
     private func processDataRow(_ row: ProcessRowData, rowIndex: Int, widths: ProcessScaledWidths) -> some View {
@@ -248,9 +242,7 @@ struct ProcessesPageView: View {
         }
         .padding(.leading, 10)
         .frame(width: width, height: ProcessColumnLayout.rowHeight, alignment: .leading)
-        .overlay(alignment: .trailing) {
-            Rectangle().fill(AppTheme.separator(colorScheme)).frame(width: 1)
-        }
+        .trailingDivider(AppTheme.separator(colorScheme))
     }
 
     private func rowTextCell(_ value: String, width: CGFloat) -> some View {
@@ -259,9 +251,7 @@ struct ProcessesPageView: View {
             .lineLimit(1)
             .padding(.leading, 8)
             .frame(width: width, height: ProcessColumnLayout.rowHeight, alignment: .leading)
-            .overlay(alignment: .trailing) {
-                Rectangle().fill(AppTheme.separator(colorScheme)).frame(width: 1)
-            }
+            .trailingDivider(AppTheme.separator(colorScheme))
     }
 
     private func localizedImpactText(_ value: String) -> String {
@@ -274,9 +264,7 @@ struct ProcessesPageView: View {
             .lineLimit(1)
             .padding(.leading, 8)
             .frame(width: width, height: ProcessColumnLayout.rowHeight, alignment: .leading)
-            .overlay(alignment: .trailing) {
-                Rectangle().fill(AppTheme.separator(colorScheme)).frame(width: 1)
-            }
+            .trailingDivider(AppTheme.separator(colorScheme))
     }
 
     private func sortKeyForColumn(_ column: ProcessColumn) -> ProcessSortKey {

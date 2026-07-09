@@ -393,11 +393,7 @@ struct PerformancePageView: View {
                     .padding(.bottom, PageInset.bottom)
             }
         }
-        .overlay(alignment: .trailing) {
-            Rectangle()
-                .fill(AppTheme.separator(colorScheme))
-                .frame(width: 1)
-        }
+        .trailingDivider(AppTheme.separator(colorScheme))
     }
 
     private var shouldShowMainChartCeiling: Bool {

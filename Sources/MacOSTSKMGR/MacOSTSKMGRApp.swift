@@ -23,8 +23,10 @@ struct MacOSTSKMGRApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.windows.forEach(configure(window:))
+        // Match persisted compact mode (@AppStorage("compact_mode")); do not force true on every launch.
+        let compactMode = UserDefaults.standard.object(forKey: "compact_mode") as? Bool ?? true
         DispatchQueue.main.async {
-            self.updateFinderBarMenuVisibility(isCompactMode: true)
+            self.updateFinderBarMenuVisibility(isCompactMode: compactMode)
         }
     }
 
@@ -57,7 +59,7 @@ struct FinderBarAppInfoCommands: Commands {
 
     var body: some Commands {
         CommandGroup(replacing: .appInfo) {
-            Button(commandState.language.text("关于 任务管理器", "About MacOSTSKMGR")) {
+            Button(commandState.language.text("关于 任务管理器", "About Task Manager")) {
                 post(.showAbout)
             }
         }

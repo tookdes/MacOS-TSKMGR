@@ -31,32 +31,29 @@ struct LiquidGlassCardModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .background {
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(.clear)
-                    .background(
-                        VisualEffectBlur(material: material, blendingMode: .withinWindow)
-                            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .fill(
-                                LinearGradient(
-                                    colors: [
-                                        (colorScheme == .dark ? tint.opacity(0.42) : tint.opacity(0.9)),
-                                        (colorScheme == .dark ? tint.opacity(0.14) : tint.opacity(0.35))
-                                    ],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                )
-                            )
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .stroke(stroke, lineWidth: 1)
-                    )
-                    .shadow(color: .black.opacity(0.08), radius: 12, x: 0, y: 8)
-            }
+            .background(cardBackground)
+    }
+
+    /// Flattened ZStack (inspired by macOS11+ branch) — easier for SwiftUI to type-check than nested `.background { }`.
+    private var cardBackground: some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        return ZStack {
+            VisualEffectBlur(material: material, blendingMode: .withinWindow)
+                .clipShape(shape)
+            shape.fill(
+                LinearGradient(
+                    colors: [
+                        colorScheme == .dark ? tint.opacity(0.42) : tint.opacity(0.9),
+                        colorScheme == .dark ? tint.opacity(0.14) : tint.opacity(0.35)
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            )
+            shape.strokeBorder(stroke, lineWidth: 1)
+        }
+        .clipShape(shape)
+        .shadow(color: Color.black.opacity(0.08), radius: 12, x: 0, y: 8)
     }
 }
 
@@ -77,22 +74,44 @@ extension View {
     func interactiveHitTarget() -> some View {
         contentShape(Rectangle())
     }
+
+    // MARK: - Edge dividers (from macOS11+ branch: avoid repeating overlay+Rectangle boilerplate)
+
+    func trailingDivider(_ color: Color, width: CGFloat = 1) -> some View {
+        overlay(alignment: .trailing) {
+            Rectangle().fill(color).frame(width: width)
+        }
+    }
+
+    func bottomDivider(_ color: Color, height: CGFloat = 1) -> some View {
+        overlay(alignment: .bottom) {
+            Rectangle().fill(color).frame(height: height)
+        }
+    }
+
+    func topDivider(_ color: Color, height: CGFloat = 1) -> some View {
+        overlay(alignment: .top) {
+            Rectangle().fill(color).frame(height: height)
+        }
+    }
 }
 
 private struct ThemeMenuPanelModifier: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
     func body(content: Content) -> some View {
         content
-            .background(
-                ZStack {
-                    VisualEffectBlur(material: .menu, blendingMode: .withinWindow)
-                    AppTheme.menuPanelOverlay(colorScheme)
-                }
-            )
+            .background(menuBackground)
             .overlay(
                 Rectangle()
-                    .stroke(AppTheme.menuPanelStroke(colorScheme), lineWidth: 1)
+                    .strokeBorder(AppTheme.menuPanelStroke(colorScheme), lineWidth: 1)
             )
-            .shadow(color: .black.opacity(0.18), radius: 8, x: 0, y: 4)
+            .shadow(color: Color.black.opacity(0.18), radius: 8, x: 0, y: 4)
+    }
+
+    private var menuBackground: some View {
+        ZStack {
+            VisualEffectBlur(material: .menu, blendingMode: .withinWindow)
+            AppTheme.menuPanelOverlay(colorScheme)
+        }
     }
 }

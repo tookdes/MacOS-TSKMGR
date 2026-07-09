@@ -64,9 +64,7 @@ struct UsersPageView: View {
                 }
                 .frame(width: widths.total, height: UsersColumnLayout.headerHeight, alignment: .leading)
                 .background(AppTheme.tableHeader(colorScheme))
-                .overlay(alignment: .bottom) {
-                    Rectangle().fill(AppTheme.strongSeparator(colorScheme)).frame(height: 1)
-                }
+                .bottomDivider(AppTheme.strongSeparator(colorScheme))
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
@@ -83,9 +81,7 @@ struct UsersPageView: View {
                                 .foregroundStyle(Color(red: 0.16, green: 0.34, blue: 0.77))
                                 .padding(.horizontal, 10)
                                 .frame(width: widths.user, height: UsersColumnLayout.rowHeight, alignment: .leading)
-                                .overlay(alignment: .trailing) {
-                                    Rectangle().fill(Color.black.opacity(0.08)).frame(width: 1)
-                                }
+                                .trailingDivider(Color.black.opacity(0.08))
 
                                 rowCell("", width: widths.status)
                                 rowCell(DisplayFormat.percentWithPrecision(totalCPU, digits: 1), width: widths.cpu)
@@ -110,9 +106,7 @@ struct UsersPageView: View {
                                     }
                                     .padding(.horizontal, 10)
                                     .frame(width: widths.user, height: UsersColumnLayout.rowHeight, alignment: .leading)
-                                    .overlay(alignment: .trailing) {
-                                        Rectangle().fill(Color.black.opacity(0.08)).frame(width: 1)
-                                    }
+                                    .trailingDivider(Color.black.opacity(0.08))
 
                                     rowCell("", width: widths.status)
                                     rowCell(DisplayFormat.percentWithPrecision(row.cpuPercent, digits: 1), width: widths.cpu)
@@ -182,9 +176,7 @@ struct UsersPageView: View {
             .frame(width: width, height: UsersColumnLayout.headerHeight, alignment: .leading)
         }
         .buttonStyle(.plain)
-        .overlay(alignment: .trailing) {
-            Rectangle().fill(AppTheme.separator(colorScheme)).frame(width: 1)
-        }
+        .trailingDivider(AppTheme.separator(colorScheme))
     }
 
     private func metricHeaderCell(_ value: String, label: String, sortKey: UsersSortKey, width: CGFloat) -> some View {
@@ -208,9 +200,7 @@ struct UsersPageView: View {
             .frame(width: width, height: UsersColumnLayout.headerHeight)
         }
         .buttonStyle(.plain)
-        .overlay(alignment: .trailing) {
-            Rectangle().fill(AppTheme.separator(colorScheme)).frame(width: 1)
-        }
+        .trailingDivider(AppTheme.separator(colorScheme))
     }
 
     private func rowCell(_ value: String, width: CGFloat) -> some View {
@@ -219,9 +209,7 @@ struct UsersPageView: View {
             .lineLimit(1)
             .padding(.horizontal, 10)
             .frame(width: width, height: UsersColumnLayout.rowHeight, alignment: .leading)
-            .overlay(alignment: .trailing) {
-                Rectangle().fill(AppTheme.separator(colorScheme)).frame(width: 1)
-            }
+            .trailingDivider(AppTheme.separator(colorScheme))
     }
 
     private func userAppRowBackground(_ row: ProcessRowData, rowIndex: Int) -> Color {
