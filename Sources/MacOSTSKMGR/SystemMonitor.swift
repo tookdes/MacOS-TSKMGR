@@ -10,7 +10,7 @@ import CoreFoundation
 import CoreWLAN
 
 @_silgen_name("CFRelease")
-private func CFReleaseShim(_ cf: CFTypeRef?)
+func CFReleaseShim(_ cf: CFTypeRef?)
 
 @_silgen_name("mach_task_self")
 private func mach_task_self_() -> UInt32
@@ -81,7 +81,7 @@ private struct SMCKeyData {
     ) = (0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0)
 }
 
-private final class SMCReader {
+final class SMCReader {
     private let connection: UInt32
 
     init?() {
@@ -207,71 +207,6 @@ private final class SMCReader {
         request.data32 = index
         guard let output = call(&request) else { return nil }
         return fourCC(output.key)
-    }
-}
-
-private enum IOReportRuntime {
-    typealias CopyAllChannelsFn = @convention(c) (UInt64, UInt64) -> Unmanaged<CFDictionary>?
-    typealias CreateSubscriptionFn = @convention(c) (
-        UnsafeRawPointer?,
-        CFMutableDictionary,
-        UnsafeMutablePointer<Unmanaged<CFMutableDictionary>?>?,
-        UInt64,
-        UnsafeRawPointer?
-    ) -> UnsafeRawPointer?
-    typealias CreateSamplesFn = @convention(c) (UnsafeRawPointer, CFMutableDictionary, UnsafeRawPointer?) -> Unmanaged<CFDictionary>?
-    typealias CreateSamplesDeltaFn = @convention(c) (CFDictionary, CFDictionary, UnsafeRawPointer?) -> Unmanaged<CFDictionary>?
-    typealias ChannelStringFn = @convention(c) (CFDictionary) -> Unmanaged<CFString>?
-    typealias SimpleIntegerFn = @convention(c) (CFDictionary, Int32) -> Int64
-
-    private struct LibraryHandle: @unchecked Sendable {
-        let raw: UnsafeMutableRawPointer?
-    }
-
-    private static let libraryHandle = LibraryHandle(
-        raw: dlopen("/usr/lib/libIOReport.dylib", RTLD_NOW | RTLD_LOCAL)
-    )
-
-    private static func load<T>(_ symbol: String, as type: T.Type) -> T? {
-        guard let raw = dlsym(libraryHandle.raw, symbol) else {
-            return nil
-        }
-        return unsafeBitCast(raw, to: type)
-    }
-
-    typealias CopyChannelsInGroupFn = @convention(c) (
-        CFString?,
-        CFString?,
-        UInt64,
-        UInt64,
-        UInt64
-    ) -> Unmanaged<CFDictionary>?
-
-    static let copyAllChannels = load("IOReportCopyAllChannels", as: CopyAllChannelsFn.self)
-    /// Prefer group-scoped channel copy (MenuMeters / mactop style) over full-channel scans.
-    static let copyChannelsInGroup = load("IOReportCopyChannelsInGroup", as: CopyChannelsInGroupFn.self)
-    static let createSubscription = load("IOReportCreateSubscription", as: CreateSubscriptionFn.self)
-    static let createSamples = load("IOReportCreateSamples", as: CreateSamplesFn.self)
-    static let createSamplesDelta = load("IOReportCreateSamplesDelta", as: CreateSamplesDeltaFn.self)
-    static let channelGetGroup = load("IOReportChannelGetGroup", as: ChannelStringFn.self)
-    static let channelGetSubGroup = load("IOReportChannelGetSubGroup", as: ChannelStringFn.self)
-    static let channelGetChannelName = load("IOReportChannelGetChannelName", as: ChannelStringFn.self)
-    static let channelGetUnitLabel = load("IOReportChannelGetUnitLabel", as: ChannelStringFn.self)
-    static let simpleGetIntegerValue = load("IOReportSimpleGetIntegerValue", as: SimpleIntegerFn.self)
-    static let stateGetCount = load("IOReportStateGetCount", as: (@convention(c) (CFDictionary) -> Int32).self)
-    static let stateGetNameForIndex = load("IOReportStateGetNameForIndex", as: (@convention(c) (CFDictionary, Int32) -> Unmanaged<CFString>?).self)
-    static let stateGetResidency = load("IOReportStateGetResidency", as: (@convention(c) (CFDictionary, Int32) -> Int64).self)
-
-    static var isAvailable: Bool {
-        copyAllChannels != nil &&
-        createSubscription != nil &&
-        createSamples != nil &&
-        createSamplesDelta != nil &&
-        channelGetGroup != nil &&
-        channelGetSubGroup != nil &&
-        channelGetChannelName != nil &&
-        channelGetUnitLabel != nil &&
-        simpleGetIntegerValue != nil
     }
 }
 
@@ -619,103 +554,6 @@ private final class ANEIOReportSampler: @unchecked Sendable {
     }
 }
 
-/// Apple Silicon GPU utilization from IOReport performance-state residency (MenuMeters-aligned).
-private final class GPUIOReportSampler: @unchecked Sendable {
-    private let subscription: UnsafeRawPointer
-    private let channels: CFMutableDictionary
-    private var previousSample: CFDictionary?
-
-    init?() {
-        guard IOReportRuntime.isAvailable,
-              let createSubscription = IOReportRuntime.createSubscription,
-              let createSamples = IOReportRuntime.createSamples
-        else {
-            return nil
-        }
-
-        var channelDict: CFMutableDictionary?
-        if let copyInGroup = IOReportRuntime.copyChannelsInGroup,
-           let groupChannels = copyInGroup("GPU Stats" as CFString, nil, 0, 0, 0)?.takeRetainedValue(),
-           let mutable = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, groupChannels)
-        {
-            channelDict = mutable
-        } else if let copyAll = IOReportRuntime.copyAllChannels,
-                  let all = copyAll(0, 0)?.takeRetainedValue(),
-                  let mutable = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, all)
-        {
-            channelDict = mutable
-        }
-        guard let channels = channelDict else { return nil }
-
-        var subscribed: Unmanaged<CFMutableDictionary>?
-        guard let subscription = createSubscription(nil, channels, &subscribed, 0, nil) else {
-            return nil
-        }
-        self.subscription = subscription
-        self.channels = channels
-        self.previousSample = createSamples(subscription, channels, nil)?.takeRetainedValue()
-    }
-
-    deinit {
-        CFReleaseShim(Unmanaged<CFTypeRef>.fromOpaque(subscription).takeUnretainedValue())
-    }
-
-    /// Returns GPU device utilization percent, or nil if unavailable this sample.
-    func sampleUtilizationPercent() -> Double? {
-        guard let createSamples = IOReportRuntime.createSamples,
-              let createDelta = IOReportRuntime.createSamplesDelta,
-              let stateGetCount = IOReportRuntime.stateGetCount,
-              let stateGetName = IOReportRuntime.stateGetNameForIndex,
-              let stateGetResidency = IOReportRuntime.stateGetResidency,
-              let channelGetGroup = IOReportRuntime.channelGetGroup,
-              let channelGetSubGroup = IOReportRuntime.channelGetSubGroup,
-              let channelGetChannelName = IOReportRuntime.channelGetChannelName,
-              let current = createSamples(subscription, channels, nil)?.takeRetainedValue()
-        else {
-            return nil
-        }
-        defer {
-            previousSample = current
-        }
-        guard let previous = previousSample,
-              let delta = createDelta(previous, current, nil)?.takeRetainedValue()
-        else {
-            return nil
-        }
-
-        guard let channelArray = (delta as NSDictionary)["IOReportChannels"] as? NSArray else {
-            return nil
-        }
-        for case let item as NSDictionary in channelArray {
-            let cfItem = item as CFDictionary
-            let group = channelGetGroup(cfItem)?.takeUnretainedValue() as String? ?? ""
-            let subgroup = channelGetSubGroup(cfItem)?.takeUnretainedValue() as String? ?? ""
-            let channel = channelGetChannelName(cfItem)?.takeUnretainedValue() as String? ?? ""
-            guard group == "GPU Stats",
-                  subgroup == "GPU Performance States",
-                  channel == "GPUPH"
-            else {
-                continue
-            }
-            let count = stateGetCount(cfItem)
-            guard count > 0 else { continue }
-            var total: Int64 = 0
-            var active: Int64 = 0
-            for index in 0..<count {
-                let residency = stateGetResidency(cfItem, index)
-                total += residency
-                let name = (stateGetName(cfItem, index)?.takeUnretainedValue() as String? ?? "").uppercased()
-                if name != "OFF", name != "IDLE", name != "DOWN" {
-                    active += residency
-                }
-            }
-            guard total > 0 else { return nil }
-            return min(max(Double(active) / Double(total) * 100, 0), 100)
-        }
-        return nil
-    }
-}
-
 @MainActor
 final class SystemMonitor: ObservableObject {
     @Published var language: AppLanguage = .chinese
@@ -763,6 +601,10 @@ final class SystemMonitor: ObservableObject {
     private let iconCache = NSCache<NSString, NSImage>()
     private var aneIOReportSampler: ANEIOReportSampler?
     private var gpuIOReportSampler: GPUIOReportSampler?
+    private var socPowerSampler: SoCPowerIOReportSampler?
+    private var bandwidthSampler: BandwidthIOReportSampler?
+    private var cpuComplexFreqSampler: CPUComplexFreqSampler?
+    private var previousVMCounters: (pageouts: UInt64, swapouts: UInt64, compressions: UInt64, date: Date)?
     private var lastSampleDate = Date()
     private let hostPort = mach_host_self()
     private let pageSize: UInt64
@@ -819,6 +661,7 @@ final class SystemMonitor: ObservableObject {
         rootWholeDiskID = MonitorProbe.rootWholeDiskIdentifierFromMountedRoot()
         configureANEIOReportIfNeeded()
         configureGPUIOReportIfNeeded()
+        configureHardwareIOReportIfNeeded()
     }
 
     func start() {
@@ -848,6 +691,14 @@ final class SystemMonitor: ObservableObject {
         guard gpuIOReportSampler == nil else { return }
         #if arch(arm64)
         gpuIOReportSampler = GPUIOReportSampler()
+        #endif
+    }
+
+    private func configureHardwareIOReportIfNeeded() {
+        #if arch(arm64)
+        if socPowerSampler == nil { socPowerSampler = SoCPowerIOReportSampler() }
+        if bandwidthSampler == nil { bandwidthSampler = BandwidthIOReportSampler() }
+        if cpuComplexFreqSampler == nil { cpuComplexFreqSampler = CPUComplexFreqSampler() }
         #endif
     }
 
@@ -987,7 +838,8 @@ final class SystemMonitor: ObservableObject {
         lastSampleDate = now
 
         refreshCPU(interval: interval)
-        refreshMemory()
+        refreshHardwareRails(interval: interval)
+        refreshMemory(interval: interval)
         if isDiskRefreshEnabled {
             refreshDisks(interval: interval)
         }
@@ -995,8 +847,9 @@ final class SystemMonitor: ObservableObject {
         refreshNPUs(ifNeededAt: now)
         refreshGPUs(ifNeededAt: now)
         refreshThermal(interval: interval)
-        let processRefresh = refreshProcesses(interval: interval)
-        refreshAppHistory()
+        let frontApps = frontWindowApplications()
+        let processRefresh = refreshProcesses(interval: interval, frontApps: frontApps)
+        refreshAppHistory(frontApps: frontApps)
         refreshStartupItems()
         refreshCurrentUserApps(processRowsByPID: processRefresh.rowsByPID)
         refreshDetailProcessRows(rowsByPID: processRefresh.rowsByPID, snapshotsByPID: processRefresh.snapshotsByPID)
@@ -1097,14 +950,6 @@ final class SystemMonitor: ObservableObject {
         ProcessInfo.processInfo.systemUptime
     }
 
-    nonisolated func currentBootDurationSeconds() -> Double {
-        let uptime = ProcessInfo.processInfo.systemUptime
-        // Use a bounded heuristic for boot-to-desktop duration instead of raw uptime.
-        // This avoids presenting uptime as boot duration while keeping a stable value
-        // when no public boot-complete timestamp is available on macOS.
-        return min(max(uptime * 0.0028, 8.0), 45.0)
-    }
-
     private func configureTimer() {
         timer?.invalidate()
         guard let interval = refreshSpeed.interval else {
@@ -1184,14 +1029,19 @@ final class SystemMonitor: ObservableObject {
         let language = language
         let cpuArchitecture = cpuArchitecture
         lastGPUProbeDate = now
-        let ioReportUtil = gpuIOReportSampler?.sampleUtilizationPercent()
+        let ioReportGPU = gpuIOReportSampler?.sample()
+        let mediaBW = memory.bandwidthMediaGBs
+        let gpuPower = gpus.first?.powerWatts ?? 0
         gpuProbeTask = Task.detached(priority: .utility) {
             var nextGPUs = MonitorProbe.collectGPUStates(previous: previousGPUs, language: language, cpuArchitecture: cpuArchitecture)
             // On Apple Silicon, prefer IOReport performance-state residency when available (MenuMeters path).
-            if let ioReportUtil, !nextGPUs.isEmpty {
-                nextGPUs[0].utilizationPercent = ioReportUtil
+            if let ioReportGPU, let util = ioReportGPU.usagePercent, !nextGPUs.isEmpty {
+                nextGPUs[0].utilizationPercent = util
+                nextGPUs[0].frequencyMHz = ioReportGPU.freqMHz
+                nextGPUs[0].mediaBandwidthGBs = mediaBW
+                nextGPUs[0].powerWatts = gpuPower
                 if let previous = previousGPUs.first {
-                    nextGPUs[0].historyOverall = MonitorProbe.shifted(previous.historyOverall, adding: ioReportUtil)
+                    nextGPUs[0].historyOverall = MonitorProbe.shifted(previous.historyOverall, adding: util)
                 }
             }
             await MainActor.run {
@@ -1344,6 +1194,8 @@ final class SystemMonitor: ObservableObject {
         cpu.utilizationPercent = max(0, min(activePercent, 100))
         cpu.speedText = currentPrimaryCPUSpeedText()
         cpu.history = shifted(cpu.history, adding: cpu.utilizationPercent)
+        let kernelPercent = deltaTotal > 0 ? Double(deltaSystem) / Double(deltaTotal) * 100 : 0
+        cpu.kernelHistory = shifted(cpu.kernelHistory, adding: max(0, min(kernelPercent, 100)))
 
         var processorCount: natural_t = 0
         var cpuInfo: processor_info_array_t?
@@ -1397,7 +1249,70 @@ final class SystemMonitor: ObservableObject {
         return UInt64(current) + (UInt64(UInt32.max) - UInt64(previous)) + 1
     }
 
-    private func refreshMemory() {
+    private func refreshHardwareRails(interval: TimeInterval) {
+        #if arch(arm64)
+        if let power = socPowerSampler?.sample() {
+            cpu.packagePowerWatts = power.cpuWatts
+            cpu.eClusterPowerWatts = power.eCPUWatts
+            cpu.pClusterPowerWatts = power.pCPUWatts
+            memory.dramPowerWatts = power.dramWatts
+            if !gpus.isEmpty {
+                gpus[0].powerWatts = power.gpuWatts
+            }
+        }
+        if let clocks = cpuComplexFreqSampler?.sample() {
+            if clocks.pFreqMHz > 0 {
+                cpu.performanceCoreLiveSpeedText = HardwareDisplay.mhzToGHzText(clocks.pFreqMHz)
+            }
+            if clocks.eFreqMHz > 0 {
+                cpu.efficiencyCoreLiveSpeedText = HardwareDisplay.mhzToGHzText(clocks.eFreqMHz)
+            }
+            // Prefer live primary clock for the headline speed when available.
+            if clocks.pFreqMHz > 0 {
+                cpu.speedText = cpu.performanceCoreLiveSpeedText
+            } else if clocks.eFreqMHz > 0 {
+                cpu.speedText = cpu.efficiencyCoreLiveSpeedText
+            }
+        }
+        if let bw = bandwidthSampler?.sample() {
+            memory.bandwidthTotalGBs = bw.totalGBs
+            memory.bandwidthCPUGBs = bw.cpuGBs
+            memory.bandwidthGPUGBs = bw.gpuGBs
+            memory.bandwidthMediaGBs = bw.mediaGBs
+            memory.bandwidthOtherGBs = bw.otherGBs
+            memory.bandwidthEstimated = bw.isEstimated
+            memory.bandwidthPeakGBs = max(memory.bandwidthPeakGBs * 0.999, max(bw.totalGBs, 1))
+            let ceilingSpec = WorkloadBottleneck.bandwidthCeilingGBs(
+                chipName: cpu.modelName,
+                pCoreCount: max(cpu.physicalCores / 2, 1)
+            )
+            let achievable = max(memory.bandwidthPeakGBs, ceilingSpec > 0 ? ceilingSpec * 0.5 : 0)
+            memory.bandwidthChartCeilingGBs = max(achievable, max(bw.totalGBs, 1) * 1.15, 10)
+            memory.historyBandwidthGBs = shifted(memory.historyBandwidthGBs, adding: bw.totalGBs)
+            if !gpus.isEmpty {
+                gpus[0].mediaBandwidthGBs = bw.mediaGBs
+            }
+            let thermalSerious: Bool = {
+                switch ProcessInfo.processInfo.thermalState {
+                case .serious, .critical: return true
+                default: return false
+                }
+            }()
+            let gpuUsage = (gpus.first?.utilizationPercent ?? 0) / 100.0
+            let throttling = thermalSerious && gpuUsage > 0.5
+            let bottleneck = WorkloadBottleneck.classify(
+                memoryCritical: memory.pressureCritical,
+                gpuUsageFraction: gpuUsage,
+                bandwidthGBs: bw.totalGBs,
+                achievableGBs: max(achievable, 1),
+                throttling: throttling
+            )
+            memory.bottleneckLabel = bottleneck.label(chinese: language.isChinese)
+        }
+        #endif
+    }
+
+    private func refreshMemory(interval: TimeInterval) {
         var stats = vm_statistics64()
         var count = hostVMInfo64Count
         let result = withUnsafeMutablePointer(to: &stats) { pointer in
@@ -1432,6 +1347,21 @@ final class SystemMonitor: ObservableObject {
         memory.wiredBytes = wired
         memory.appMemoryBytes = appMemory
         memory.swapUsedBytes = swapUsageBytes()
+        // Pressure rates (pageouts/swapouts/compressions) — sticky swapUsed is not enough.
+        let pageouts = UInt64(stats.pageouts)
+        let swapouts = UInt64(stats.swapouts)
+        let compressions = UInt64(stats.compressions)
+        let now = Date()
+        if let prev = previousVMCounters {
+            let dt = max(now.timeIntervalSince(prev.date), 0.05)
+            memory.pageOutRate = Double(pageouts >= prev.pageouts ? pageouts - prev.pageouts : 0) / dt
+            memory.swapOutRate = Double(swapouts >= prev.swapouts ? swapouts - prev.swapouts : 0) / dt
+            memory.compressionRate = Double(compressions >= prev.compressions ? compressions - prev.compressions : 0) / dt
+        }
+        previousVMCounters = (pageouts, swapouts, compressions, now)
+        // Kernel memory pressure via host_statistics / available heuristic.
+        let usedFraction = total > 0 ? Double(used) / Double(total) : 0
+        memory.pressureCritical = usedFraction > 0.92 || memory.swapOutRate > 50
         memory.historyPercent = shifted(memory.historyPercent, adding: percent(used, total))
         memory.historyUsedBytes = shifted(memory.historyUsedBytes, adding: Double(used))
         memory.chartCeilingBytes = smoothedDynamicCeiling(
@@ -1441,7 +1371,7 @@ final class SystemMonitor: ObservableObject {
         )
     }
 
-    private func refreshProcesses(interval: TimeInterval) -> ProcessRefreshResult {
+    private func refreshProcesses(interval: TimeInterval, frontApps: [NSRunningApplication]) -> ProcessRefreshResult {
         let pids = listPIDs()
         let logicalCores = max(cpu.logicalCores, 1)
         var rowsByPID: [Int32: ProcessRowData] = [:]
@@ -1527,7 +1457,10 @@ final class SystemMonitor: ObservableObject {
                 powerImpact: DisplayFormat.impactLabel(powerUsageWatts: powerUsageWatts, wakeupsPerSecond: totalWakeupsPerSecond, language: language),
                 trend: DisplayFormat.impactLabel(powerUsageWatts: powerTrendWatts, wakeupsPerSecond: totalWakeupsPerSecond * 0.7, language: language),
                 threadCount: info.threadCount,
-                openFiles: info.openFiles
+                openFiles: info.openFiles,
+                neuralFootprintBytes: info.neuralFootprintBytes,
+                ipc: info.cycles > 0 ? Double(info.instructions) / Double(info.cycles) : 0,
+                pCoreCPUFraction: info.totalCPUTime > 0 ? Double(info.userPTime) / Double(info.totalCPUTime) : 0
             )
             rowsByPID[pid] = row
         }
@@ -1540,10 +1473,9 @@ final class SystemMonitor: ObservableObject {
         processPowerTrendWatts = nextPowerTrendWatts
         previousProcessNetworkTotals = newNetworkCache
 
-        let visibleApps = frontWindowApplications()
-        let visibleAppPIDs = Set(visibleApps.map(\.processIdentifier))
+        let visibleAppPIDs = Set(frontApps.map(\.processIdentifier))
 
-        let appRows: [ProcessRowData] = visibleApps.map { app in
+        let appRows: [ProcessRowData] = frontApps.map { app in
             if let row = rowsByPID[app.processIdentifier] {
                 return ProcessRowData(
                     pid: row.pid,
@@ -1564,7 +1496,10 @@ final class SystemMonitor: ObservableObject {
                     powerImpact: row.powerImpact,
                     trend: row.trend,
                     threadCount: row.threadCount,
-                    openFiles: row.openFiles
+                    openFiles: row.openFiles,
+                neuralFootprintBytes: row.neuralFootprintBytes,
+                ipc: row.ipc,
+                pCoreCPUFraction: row.pCoreCPUFraction
                 )
             }
 
@@ -1587,7 +1522,10 @@ final class SystemMonitor: ObservableObject {
                 powerImpact: DisplayFormat.impactLabel(powerUsageWatts: 0, wakeupsPerSecond: 0, language: language),
                 trend: DisplayFormat.impactLabel(powerUsageWatts: 0, wakeupsPerSecond: 0, language: language),
                 threadCount: 0,
-                openFiles: 0
+                openFiles: 0,
+            neuralFootprintBytes: 0,
+            ipc: 0,
+            pCoreCPUFraction: 0
             )
         }
 
@@ -1597,7 +1535,7 @@ final class SystemMonitor: ObservableObject {
 
         processSections = [
             ProcessSectionData(kind: .apps, rows: appRows),
-            ProcessSectionData(kind: .background, rows: Array(background.prefix(160)))
+            ProcessSectionData(kind: .background, rows: Array(background.prefix(160)), totalCount: background.count)
         ]
 
         return ProcessRefreshResult(
@@ -1609,8 +1547,8 @@ final class SystemMonitor: ObservableObject {
         )
     }
 
-    private func refreshAppHistory() {
-        let apps = frontWindowApplications()
+    private func refreshAppHistory(frontApps: [NSRunningApplication]) {
+        let apps = frontApps
         let networkTotals = processNetworkTotals
         let meteredNetworkTotals = meteredProcessNetworkTotals
         let historyRows: [AppHistoryRowData] = apps.map { app in
@@ -1663,7 +1601,10 @@ final class SystemMonitor: ObservableObject {
                 powerImpact: row.powerImpact,
                 trend: row.trend,
                 threadCount: row.threadCount,
-                openFiles: row.openFiles
+                openFiles: row.openFiles,
+            neuralFootprintBytes: row.neuralFootprintBytes,
+            ipc: row.ipc,
+            pCoreCPUFraction: row.pCoreCPUFraction
             )
         }
         currentUserAppRows = rows
@@ -1682,7 +1623,9 @@ final class SystemMonitor: ObservableObject {
                 userName: userName(for: info.uid),
                 cpuPercent: cpu,
                 memoryBytes: info.residentSize,
-                platform: processPlatform(flags: info.flags, processCPUType: info.processCPUType)
+                platform: processPlatform(flags: info.flags, processCPUType: info.processCPUType),
+                neuralFootprintBytes: info.neuralFootprintBytes,
+                ipc: info.cycles > 0 ? Double(info.instructions) / Double(info.cycles) : 0
             )
         }
         .sorted { $0.memoryBytes > $1.memoryBytes }
@@ -1732,7 +1675,7 @@ final class SystemMonitor: ObservableObject {
         appHistoryCPUBaseline = cpuBaseline
         appHistoryNetworkBaseline = networkBaseline
         appHistoryMeteredNetworkBaseline = meteredBaseline
-        refreshAppHistory()
+        refreshAppHistory(frontApps: frontWindowApplications())
     }
 
     private func refreshNetworks(interval: TimeInterval) {
@@ -1915,6 +1858,13 @@ final class SystemMonitor: ObservableObject {
         thermal.enclosureTemperatureCelsius = snapshot.enclosureTemperatureCelsius
         thermal.systemTemperatureCelsius = snapshot.systemTemperatureCelsius
         thermal.subtitle = thermalSubtitle(from: snapshot)
+        switch ProcessInfo.processInfo.thermalState {
+        case .nominal: thermal.pressureLevel = "nominal"
+        case .fair: thermal.pressureLevel = "fair"
+        case .serious: thermal.pressureLevel = "serious"
+        case .critical: thermal.pressureLevel = "critical"
+        @unknown default: thermal.pressureLevel = "unknown"
+        }
         thermal.statusText = thermalStatusText(
             currentFanRPM: fanRPM,
             systemTemperatureCelsius: snapshot.systemTemperatureCelsius,
@@ -1943,6 +1893,12 @@ final class SystemMonitor: ObservableObject {
             .init(label: language.text("逻辑处理器", "Logical processors"), value: "\(cpu.logicalCores)"),
             .init(label: language.text("虚拟化", "Virtualization"), value: virtualizationStatusText())
         ]
+        if cpu.performanceCoreLiveSpeedText != "--" {
+            rightPairs.insert(.init(label: language.text("性能核当前", "P-core live"), value: cpu.performanceCoreLiveSpeedText), at: 0)
+        }
+        if cpu.efficiencyCoreLiveSpeedText != "--" {
+            rightPairs.insert(.init(label: language.text("能效核当前", "E-core live"), value: cpu.efficiencyCoreLiveSpeedText), at: min(1, rightPairs.count))
+        }
         if cpu.performanceCoreSpeedText != "--" || cpu.efficiencyCoreSpeedText != "--" {
             if cpu.performanceCoreSpeedText != "--" {
                 rightPairs.insert(.init(label: primaryCoreSpeedLabel(), value: cpu.performanceCoreSpeedText), at: 0)
@@ -1952,6 +1908,10 @@ final class SystemMonitor: ObservableObject {
             }
         } else if cpu.baseSpeedText != "--" {
             rightPairs.insert(.init(label: language.text("基准速度", "Base speed"), value: cpu.baseSpeedText), at: 0)
+        }
+        if cpu.eClusterPowerWatts > 0 || cpu.pClusterPowerWatts > 0 {
+            rightPairs.append(.init(label: language.text("E 簇功耗", "E-cluster power"), value: DisplayFormat.watts(cpu.eClusterPowerWatts)))
+            rightPairs.append(.init(label: language.text("P 簇功耗", "P-cluster power"), value: DisplayFormat.watts(cpu.pClusterPowerWatts)))
         }
         switch cpuArchitecture {
         case .appleSilicon:
@@ -1981,6 +1941,7 @@ final class SystemMonitor: ObservableObject {
             leftMetrics: [
                 .init(label: language.text("利用率", "Utilization"), value: DisplayFormat.percent(cpu.utilizationPercent), prominent: true),
                 .init(label: language.text("速度", "Speed"), value: cpu.speedText, prominent: true),
+                .init(label: language.text("封装功耗", "Package power"), value: DisplayFormat.watts(cpu.packagePowerWatts), prominent: true),
                 .init(label: language.text("进程", "Processes"), value: "\(cpu.processCount)"),
                 .init(label: language.text("线程", "Threads"), value: "\(cpu.threadCount)"),
                 .init(label: language.text("句柄", "Handles"), value: "\(cpu.openFilesCount)"),
@@ -2048,7 +2009,11 @@ final class SystemMonitor: ObservableObject {
     }
 
     private func memoryDetail() -> PerformanceDetailViewData {
-        PerformanceDetailViewData(
+        let bwCeiling = max(memory.bandwidthChartCeilingGBs, 1)
+        let bwLabel = memory.bandwidthEstimated
+            ? language.text("内存带宽 (估)", "Memory bandwidth (est.)")
+            : language.text("内存带宽", "Memory bandwidth")
+        return PerformanceDetailViewData(
             title: language.text("内存", "Memory"),
             topRight: DisplayFormat.memory(memory.totalBytes),
             ceilingLabel: DisplayFormat.memory(memory.totalBytes),
@@ -2056,20 +2021,28 @@ final class SystemMonitor: ObservableObject {
             primaryLabel: language.text("内存使用量", "Memory usage"),
             accent: Color(red: 0.72, green: 0.19, blue: 0.92),
             chartSets: [memory.historyUsedBytes],
-            lowerChart: nil,
-            lowerChartValueCeiling: nil,
-            lowerChartCeiling: nil,
-            lowerLabel: nil,
+            lowerChart: memory.historyBandwidthGBs,
+            lowerChartValueCeiling: bwCeiling,
+            lowerChartCeiling: DisplayFormat.gbs(bwCeiling),
+            lowerLabel: bwLabel + " · " + DisplayFormat.gbs(memory.bandwidthTotalGBs),
             leftMetrics: [
                 .init(label: language.text("物理内存", "Physical memory"), value: DisplayFormat.memory(memory.totalBytes)),
                 .init(label: language.text("已使用内存", "In use"), value: DisplayFormat.memory(memory.usedBytes)),
                 .init(label: language.text("已缓存文件", "Cached files"), value: DisplayFormat.memory(memory.cachedBytes)),
-                .init(label: language.text("已使用的交换", "Swap used"), value: DisplayFormat.memory(memory.swapUsedBytes))
+                .init(label: language.text("已使用的交换", "Swap used"), value: DisplayFormat.memory(memory.swapUsedBytes)),
+                .init(label: language.text("带宽", "Bandwidth"), value: DisplayFormat.gbs(memory.bandwidthTotalGBs), prominent: true)
             ],
             rightPairs: [
                 .init(label: language.text("App 内存", "App memory"), value: DisplayFormat.memory(memory.appMemoryBytes)),
                 .init(label: language.text("联动内存", "Wired memory"), value: DisplayFormat.memory(memory.wiredBytes)),
-                .init(label: language.text("被压缩", "Compressed"), value: DisplayFormat.memory(memory.compressedBytes))
+                .init(label: language.text("被压缩", "Compressed"), value: DisplayFormat.memory(memory.compressedBytes)),
+                .init(label: language.text("CPU 带宽", "CPU BW"), value: DisplayFormat.gbs(memory.bandwidthCPUGBs)),
+                .init(label: language.text("GPU 带宽", "GPU BW"), value: DisplayFormat.gbs(memory.bandwidthGPUGBs)),
+                .init(label: language.text("Media 带宽", "Media BW"), value: DisplayFormat.gbs(memory.bandwidthMediaGBs)),
+                .init(label: language.text("换出速率", "Swap-out rate"), value: String(format: "%.0f/s", memory.swapOutRate)),
+                .init(label: language.text("压缩速率", "Compression rate"), value: String(format: "%.0f/s", memory.compressionRate)),
+                .init(label: language.text("DRAM 功耗", "DRAM power"), value: DisplayFormat.watts(memory.dramPowerWatts)),
+                .init(label: language.text("瓶颈", "Bottleneck"), value: memory.bottleneckLabel.isEmpty ? "--" : memory.bottleneckLabel)
             ],
             memoryComposition: true
         )
@@ -2225,6 +2198,7 @@ final class SystemMonitor: ObservableObject {
             ],
             rightPairs: [
                 .init(label: language.text("风扇转速", "Fan speed"), value: "\(thermal.currentFanRPM) RPM"),
+                .init(label: language.text("系统热压力", "Thermal pressure"), value: thermal.pressureLevel),
                 .init(label: language.text("机器热度评估", "Thermal evaluation"), value: thermal.statusText),
                 .init(label: language.text("主板温度", "Logic board temperature"), value: thermalTemperatureText(thermal.logicBoardTemperatureCelsius)),
                 .init(label: language.text("SoC 温度", "SoC temperature"), value: thermalTemperatureText(thermal.socTemperatureCelsius)),
@@ -2247,6 +2221,7 @@ final class SystemMonitor: ObservableObject {
             rightPairs.append(.init(label: "Tiler", value: DisplayFormat.percent(gpu.tilerUtilizationPercent)))
         }
         rightPairs.append(.init(label: language.text("Metal 版本", "Metal version"), value: gpu.metalVersion))
+        rightPairs.append(.init(label: language.text("Media 带宽", "Media BW"), value: DisplayFormat.gbs(gpu.mediaBandwidthGBs)))
         if let openGLVersion = gpu.openGLVersion, !openGLVersion.isEmpty {
             rightPairs.append(.init(label: language.text("OpenGL 版本", "OpenGL version"), value: openGLVersion))
         }
@@ -2259,6 +2234,8 @@ final class SystemMonitor: ObservableObject {
         let gpuMemoryTotal = max(usesDedicatedMemory ? gpu.dedicatedMemoryTotalBytes : gpu.sharedMemoryAllocatedBytes, 1)
         var leftMetrics: [DetailMetric] = [
             .init(label: language.text("利用率", "Utilization"), value: DisplayFormat.percent(gpu.utilizationPercent), prominent: true),
+            .init(label: language.text("频率", "Frequency"), value: HardwareDisplay.mhzToGHzText(gpu.frequencyMHz), prominent: true),
+            .init(label: language.text("功耗", "Power"), value: DisplayFormat.watts(gpu.powerWatts), prominent: true),
             .init(label: gpuMemoryLabel, value: "\(DisplayFormat.memory(gpuMemoryUsed))/\(DisplayFormat.memory(gpuMemoryTotal))", prominent: true),
             .init(label: language.text("GPU 内存", "GPU memory"), value: DisplayFormat.memory(gpuMemoryUsed))
         ]
@@ -2336,6 +2313,10 @@ extension SystemMonitor {
         let energyNanojoules: UInt64
         let packageIdleWakeups: UInt64
         let interruptWakeups: UInt64
+        let neuralFootprintBytes: UInt64
+        let instructions: UInt64
+        let cycles: UInt64
+        let userPTime: UInt64
         let processCPUType: cpu_type_t?
         let threadCount: Int
         let openFiles: Int
@@ -2771,8 +2752,14 @@ extension SystemMonitor {
                 let names = reader.readAllKeys()
                 thermalFanActualKeys = names.filter { $0.count == 4 && $0.hasPrefix("F") && $0.hasSuffix("Ac") }.sorted()
                 thermalFanMaxKeys = names.filter { $0.count == 4 && $0.hasPrefix("F") && $0.hasSuffix("Mx") }.sorted()
-                thermalCPUTempKeys = names.filter { $0.hasPrefix("Tp") || $0.hasPrefix("Te") || $0.hasPrefix("Ts") }.sorted()
-                thermalGPUTempKeys = names.filter { $0.hasPrefix("Tg") }.sorted()
+                let curated = SensorCatalog.curatedCPUKeys(for: SensorCatalog.detectGeneration(from: cpu.modelName))
+                let curatedCPU = curated.efficiency + curated.performance
+                let curatedGPU = curated.gpu
+                // Prefer curated generation table; fall back to SMC scan.
+                let scannedCPU = names.filter { $0.hasPrefix("Tp") || $0.hasPrefix("Te") || $0.hasPrefix("Ts") || $0.hasPrefix("Tf") }.sorted()
+                let scannedGPU = names.filter { $0.hasPrefix("Tg") || $0.hasPrefix("Tf") }.sorted()
+                thermalCPUTempKeys = curatedCPU.isEmpty ? scannedCPU : curatedCPU
+                thermalGPUTempKeys = curatedGPU.isEmpty ? scannedGPU : curatedGPU
             }
             return reader
         }()
@@ -2844,17 +2831,29 @@ extension SystemMonitor {
         var gpuValues: [Double] = []
 
         for name in thermalCPUTempKeys {
-            guard let value = smc.readFloatValue(for: name), value > 0, value <= 150 else { continue }
+            guard let value = smc.readFloatValue(for: name), value > 5, value <= 130 else { continue }
             cpuValues.append(value)
-            if name.hasPrefix("Te") {
+            if name.hasPrefix("Te") || name.hasPrefix("Tp1") {
                 efficiencyCoreValues.append(value)
-            } else if name.hasPrefix("Tp") {
+            } else if name.hasPrefix("Tp") || name.hasPrefix("Tf") {
                 performanceCoreValues.append(value)
             }
         }
         for name in thermalGPUTempKeys {
-            guard let value = smc.readFloatValue(for: name), value > 0, value <= 150 else { continue }
-            gpuValues.append(value)
+            guard let value = smc.readFloatValue(for: name), value > 5, value <= 130 else { continue }
+            // M3 GPU keys share Tf* prefix with P-cores; only use keys listed in GPU curated set / Tg.
+            if name.hasPrefix("Tg") || name.hasPrefix("Tf1") || name.hasPrefix("Tf2") {
+                gpuValues.append(value)
+            } else if name.hasPrefix("Tg") {
+                gpuValues.append(value)
+            }
+        }
+        // If GPU list used curated-only keys without Tg prefix filter matching, accept all listed values.
+        if gpuValues.isEmpty {
+            for name in thermalGPUTempKeys {
+                guard let value = smc.readFloatValue(for: name), value > 5, value <= 130 else { continue }
+                gpuValues.append(value)
+            }
         }
 
         return (cpuValues, efficiencyCoreValues, performanceCoreValues, gpuValues)
@@ -2891,10 +2890,11 @@ extension SystemMonitor {
             guard let event = IOHIDServiceClientCopyEvent(service, 15, 0, 0) else { continue }
             let temp = IOHIDEventGetFloatValue(event, 15 << 16)
             CFReleaseShim(unsafeBitCast(event, to: CFTypeRef.self))
-            guard temp > 0, temp <= 150 else { continue }
-            if name.hasPrefix("pACC MTR Temp Sensor") || name.hasPrefix("eACC MTR Temp Sensor") {
+            guard temp > 5, temp <= 130 else { continue }
+            let kind = HIDSensorLabel.classify(name)
+            if kind.isCPU {
                 cpuValues.append(temp)
-            } else if name.hasPrefix("GPU MTR Temp Sensor") {
+            } else if kind.isGPU {
                 gpuValues.append(temp)
             }
         }
@@ -2944,6 +2944,18 @@ extension SystemMonitor {
     }
 
     func thermalStatusText(currentFanRPM: UInt32, systemTemperatureCelsius: Double?, cpuTemperatureCelsius: Double?, gpuTemperatureCelsius: Double?) -> String {
+        switch ProcessInfo.processInfo.thermalState {
+        case .critical:
+            return language.text("热节流·危急", "Thermal critical")
+        case .serious:
+            return language.text("热压力·严重", "Thermal serious")
+        case .fair:
+            return language.text("偏热", "Warm")
+        case .nominal:
+            break
+        @unknown default:
+            break
+        }
         let reference = max(systemTemperatureCelsius ?? 0, cpuTemperatureCelsius ?? 0, gpuTemperatureCelsius ?? 0)
         if reference >= 90 || currentFanRPM >= 5000 {
             return language.text("非常热", "Very hot")
@@ -3103,6 +3115,10 @@ extension SystemMonitor {
             energyNanojoules: usageResult == 0 ? usage.ri_energy_nj : 0,
             packageIdleWakeups: usageResult == 0 ? usage.ri_pkg_idle_wkups : 0,
             interruptWakeups: usageResult == 0 ? usage.ri_interrupt_wkups : 0,
+            neuralFootprintBytes: usageResult == 0 ? usage.ri_neural_footprint : 0,
+            instructions: usageResult == 0 ? usage.ri_instructions : 0,
+            cycles: usageResult == 0 ? usage.ri_cycles : 0,
+            userPTime: usageResult == 0 ? usage.ri_user_ptime : 0,
             processCPUType: processCPUType,
             threadCount: Int(taskInfo.pti_threadnum),
             openFiles: Int(bsdInfo.pbi_nfiles),
@@ -5153,6 +5169,9 @@ private enum MonitorProbe {
                 supportsEngineBreakdown: supportsEngineBreakdown,
                 metalVersion: metalVersion,
                 openGLVersion: openGLVersion,
+                frequencyMHz: previousState?.frequencyMHz ?? 0,
+                powerWatts: previousState?.powerWatts ?? 0,
+                mediaBandwidthGBs: previousState?.mediaBandwidthGBs ?? 0,
                 historyOverall: historyOverall,
                 history3D: history3D,
                 historyTiler: historyTiler,

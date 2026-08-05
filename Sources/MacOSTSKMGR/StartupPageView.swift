@@ -35,7 +35,7 @@ struct StartupPageView: View {
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
                     Spacer()
-                    Text(language.text("本次系统启动时间: ", "Startup time: ") + "\(String(format: "%.1f", monitor.currentBootDurationSeconds())) " + language.text("秒", "s"))
+                    Text(language.text("本次会话运行时间: ", "Session uptime: ") + DisplayFormat.uptime(monitor.currentBootSeconds()))
                         .font(.system(size: 14))
                         .foregroundStyle(AppTheme.primaryText(colorScheme))
                 }

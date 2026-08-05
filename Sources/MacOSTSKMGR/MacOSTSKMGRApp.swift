@@ -34,6 +34,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         true
     }
 
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        // Bring the window back after "Hide when minimized" ordered it out.
+        for window in sender.windows {
+            if window.isMiniaturized {
+                window.deminiaturize(nil)
+            }
+            window.makeKeyAndOrderFront(nil)
+        }
+        return true
+    }
+
     func updateFinderBarMenuVisibility(isCompactMode: Bool) {
         guard let items = NSApp.mainMenu?.items else { return }
         for (index, item) in items.enumerated() {
@@ -117,14 +128,6 @@ struct FinderBarCustomMenuCommands: Commands {
                     checkmarkLabel(
                         commandState.language.text("置于顶层", "Always on top"),
                         checked: commandState.alwaysOnTop
-                    )
-                }
-                Button {
-                    post(.toggleUseSmallValues)
-                } label: {
-                    checkmarkLabel(
-                        commandState.language.text("使用小值", "Use small values"),
-                        checked: commandState.useSmallValues
                     )
                 }
                 Button {

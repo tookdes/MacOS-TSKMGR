@@ -10,8 +10,10 @@ private enum DetailsColumnLayout {
     static let user: CGFloat = 120
     static let cpu: CGFloat = 70
     static let memory: CGFloat = 96
+    static let neural: CGFloat = 88
+    static let ipc: CGFloat = 56
     static let platform: CGFloat = 90
-    static let totalWidth: CGFloat = name + pid + status + user + cpu + memory + platform
+    static let totalWidth: CGFloat = name + pid + status + user + cpu + memory + neural + ipc + platform
     static let rowHeight: CGFloat = 34
     static let headerHeight: CGFloat = 44
 }
@@ -23,6 +25,8 @@ private enum DetailsSortKey {
     case user
     case cpu
     case memory
+    case neural
+    case ipc
     case platform
 }
 
@@ -57,6 +61,8 @@ struct DetailsPageView: View {
                     headerCell(language.text("用户名", "User name"), sortKey: .user, width: widths.user)
                     headerCell("CPU", sortKey: .cpu, width: widths.cpu)
                     headerCell(language.text("内存(活动...)", "Memory (act...)"), sortKey: .memory, width: widths.memory)
+                    headerCell(language.text("神经内存", "Neural"), sortKey: .neural, width: widths.neural)
+                    headerCell("IPC", sortKey: .ipc, width: widths.ipc)
                     headerCell(language.text("平台", "Platform"), sortKey: .platform, width: widths.platform)
                 }
                 .frame(width: widths.total, height: DetailsColumnLayout.headerHeight, alignment: .leading)
@@ -73,6 +79,8 @@ struct DetailsPageView: View {
                                 rowCell(row.userName, width: widths.user)
                                 rowCell(DisplayFormat.percentWithPrecision(row.cpuPercent, digits: 1), width: widths.cpu)
                                 rowCell(memoryText(for: row), width: widths.memory)
+                                rowCell(DisplayFormat.memory(row.neuralFootprintBytes), width: widths.neural)
+                                rowCell(DisplayFormat.ipc(row.ipc), width: widths.ipc)
                                 rowCell(language.localizePlatform(row.platform), width: widths.platform)
                             }
                             .frame(height: DetailsColumnLayout.rowHeight)
@@ -106,6 +114,8 @@ struct DetailsPageView: View {
             case .user: result = lhs.userName.localizedStandardCompare(rhs.userName) == .orderedAscending
             case .cpu: result = lhs.cpuPercent < rhs.cpuPercent
             case .memory: result = lhs.memoryBytes < rhs.memoryBytes
+            case .neural: result = lhs.neuralFootprintBytes < rhs.neuralFootprintBytes
+            case .ipc: result = lhs.ipc < rhs.ipc
             case .platform: result = lhs.platform.localizedStandardCompare(rhs.platform) == .orderedAscending
         }
         return ascending ? result : !result
@@ -257,7 +267,10 @@ struct DetailsPageView: View {
             powerImpact: "",
             trend: "",
             threadCount: 0,
-            openFiles: 0
+            openFiles: 0,
+            neuralFootprintBytes: row.neuralFootprintBytes,
+            ipc: row.ipc,
+            pCoreCPUFraction: 0
         )
     }
 
@@ -294,6 +307,8 @@ private struct DetailsScaledWidths {
     let user: CGFloat
     let cpu: CGFloat
     let memory: CGFloat
+    let neural: CGFloat
+    let ipc: CGFloat
     let platform: CGFloat
 
     init(scale: CGFloat) {
@@ -303,8 +318,10 @@ private struct DetailsScaledWidths {
         user = DetailsColumnLayout.user * scale
         cpu = DetailsColumnLayout.cpu * scale
         memory = DetailsColumnLayout.memory * scale
+        neural = DetailsColumnLayout.neural * scale
+        ipc = DetailsColumnLayout.ipc * scale
         platform = DetailsColumnLayout.platform * scale
     }
 
-    var total: CGFloat { name + pid + status + user + cpu + memory + platform }
+    var total: CGFloat { name + pid + status + user + cpu + memory + neural + ipc + platform }
 }

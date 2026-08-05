@@ -973,7 +973,7 @@ struct PerformancePageView: View {
                     GridChart(values: values, color: detail.accent, filled: true)
                 if showsKernelTime {
                     GridChart(
-                        values: kernelOverlayValues(from: values),
+                        values: kernelOverlayValues(),
                             color: detail.accent.opacity(0.65),
                             verticalSteps: 8,
                             horizontalSteps: 6,
@@ -1023,7 +1023,7 @@ struct PerformancePageView: View {
 
             if showsKernelTime {
                 GridChart(
-                    values: kernelOverlayValues(from: values),
+                    values: kernelOverlayValues(),
                     color: detail.accent.opacity(0.65),
                     verticalSteps: 8,
                     horizontalSteps: 6,
@@ -1040,8 +1040,8 @@ struct PerformancePageView: View {
         )
     }
 
-    private func kernelOverlayValues(from values: [Double]) -> [Double] {
-        values.map { min($0 * 0.55, 100) }
+    private func kernelOverlayValues() -> [Double] {
+        monitor.cpu.kernelHistory
     }
 
     private func standardSingleChart(_ detail: PerformanceDetailViewData) -> some View {

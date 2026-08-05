@@ -5,19 +5,17 @@ private enum UsersColumnLayout {
     static let insetTrailing: CGFloat = 14
     static let scrollBarReserve: CGFloat = 18
     static let user: CGFloat = 330
-    static let status: CGFloat = 120
     static let cpu: CGFloat = 88
     static let memory: CGFloat = 108
     static let disk: CGFloat = 96
     static let network: CGFloat = 88
-    static let totalWidth: CGFloat = user + status + cpu + memory + disk + network
+    static let totalWidth: CGFloat = user + cpu + memory + disk + network
     static let rowHeight: CGFloat = 34
     static let headerHeight: CGFloat = 44
 }
 
 private enum UsersSortKey {
     case user
-    case status
     case cpu
     case memory
     case disk
@@ -56,7 +54,6 @@ struct UsersPageView: View {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 0) {
                     headerCell(language.text("用户", "User"), sortKey: .user, width: widths.user)
-                    headerCell(language.text("状态", "Status"), sortKey: .status, width: widths.status)
                     metricHeaderCell(DisplayFormat.percent(totalCPU), label: "CPU", sortKey: .cpu, width: widths.cpu)
                     metricHeaderCell(DisplayFormat.memory(totalMemory), label: language.text("内存", "Memory"), sortKey: .memory, width: widths.memory)
                     metricHeaderCell(DisplayFormat.throughput(totalDisk), label: language.text("磁盘", "Disk"), sortKey: .disk, width: widths.disk)
@@ -83,7 +80,6 @@ struct UsersPageView: View {
                                 .frame(width: widths.user, height: UsersColumnLayout.rowHeight, alignment: .leading)
                                 .trailingDivider(Color.black.opacity(0.08))
 
-                                rowCell("", width: widths.status)
                                 rowCell(DisplayFormat.percentWithPrecision(totalCPU, digits: 1), width: widths.cpu)
                                 rowCell(summaryMemoryText(totalMemory), width: widths.memory)
                                 rowCell(summaryDiskText(totalDisk), width: widths.disk)
@@ -108,7 +104,6 @@ struct UsersPageView: View {
                                     .frame(width: widths.user, height: UsersColumnLayout.rowHeight, alignment: .leading)
                                     .trailingDivider(Color.black.opacity(0.08))
 
-                                    rowCell("", width: widths.status)
                                     rowCell(DisplayFormat.percentWithPrecision(row.cpuPercent, digits: 1), width: widths.cpu)
                                     rowCell(memoryText(for: row), width: widths.memory)
                                     rowCell(diskText(for: row), width: widths.disk)
@@ -142,8 +137,6 @@ struct UsersPageView: View {
             switch sortKey {
             case .user:
                 result = lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-            case .status:
-                result = true
             case .cpu:
                 result = lhs.cpuPercent < rhs.cpuPercent
             case .memory:
@@ -233,7 +226,7 @@ struct UsersPageView: View {
             ascending.toggle()
         } else {
             sortKey = key
-            ascending = (key == .user || key == .status)
+            ascending = (key == .user)
         }
     }
 
@@ -339,7 +332,8 @@ struct UsersPageView: View {
         case .value:
             return DisplayFormat.throughput(row.diskBytesPerSecond)
         case .percent:
-            let percent = min(Double(row.diskBytesPerSecond) / 4_000_000 * 100, 100)
+            let ceiling = max(monitor.disks.map(\.transferChartCeilingBytesPerSecond).max() ?? 0, 4 * 1024 * 1024)
+            let percent = min(Double(row.diskBytesPerSecond) / Double(ceiling) * 100, 100)
             return DisplayFormat.percentWithPrecision(percent, digits: 0)
         }
     }
@@ -372,7 +366,8 @@ struct UsersPageView: View {
         case .value:
             return DisplayFormat.throughput(totalDisk)
         case .percent:
-            let percent = min(Double(totalDisk) / 4_000_000 * 100, 100)
+            let ceiling = max(monitor.disks.map(\.transferChartCeilingBytesPerSecond).max() ?? 0, 4 * 1024 * 1024)
+            let percent = min(Double(totalDisk) / Double(ceiling) * 100, 100)
             return DisplayFormat.percentWithPrecision(percent, digits: 0)
         }
     }
@@ -392,7 +387,6 @@ struct UsersPageView: View {
 
 private struct UsersScaledWidths {
     let user: CGFloat
-    let status: CGFloat
     let cpu: CGFloat
     let memory: CGFloat
     let disk: CGFloat
@@ -400,12 +394,11 @@ private struct UsersScaledWidths {
 
     init(scale: CGFloat) {
         user = UsersColumnLayout.user * scale
-        status = UsersColumnLayout.status * scale
         cpu = UsersColumnLayout.cpu * scale
         memory = UsersColumnLayout.memory * scale
         disk = UsersColumnLayout.disk * scale
         network = UsersColumnLayout.network * scale
     }
 
-    var total: CGFloat { user + status + cpu + memory + disk + network }
+    var total: CGFloat { user + cpu + memory + disk + network }
 }

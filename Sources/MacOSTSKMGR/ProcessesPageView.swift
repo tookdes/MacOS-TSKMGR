@@ -5,21 +5,19 @@ private enum ProcessColumnLayout {
     static let pageInsetTrailing: CGFloat = 14
     static let scrollBarReserve: CGFloat = 18
     static let name: CGFloat = 380
-    static let status: CGFloat = 120
     static let cpu: CGFloat = 88
     static let memory: CGFloat = 108
     static let disk: CGFloat = 96
     static let network: CGFloat = 88
     static let power: CGFloat = 126
     static let trend: CGFloat = 138
-    static let totalWidth: CGFloat = name + status + cpu + memory + disk + network + power + trend
+    static let totalWidth: CGFloat = name + cpu + memory + disk + network + power + trend
     static let rowHeight: CGFloat = 36
     static let headerHeight: CGFloat = 50
 }
 
 private enum ProcessColumn {
     case name
-    case status
     case cpu
     case memory
     case disk
@@ -88,7 +86,6 @@ struct ProcessesPageView: View {
     private func processHeaderRow(widths: ProcessScaledWidths) -> some View {
         HStack(spacing: 0) {
             tableCellHeader(language.text("名称", "Name"), sortKey: .name, width: widths.width(for: .name), background: AppTheme.tableHeader(colorScheme), align: .leading)
-            tableCellHeader(language.text("状态", "Status"), sortKey: .status, width: widths.width(for: .status), background: AppTheme.tableHeader(colorScheme), align: .leading)
             tableMetricHeader(DisplayFormat.percent(monitor.cpu.utilizationPercent), label: "CPU", sortKey: .cpu, width: widths.width(for: .cpu))
             tableMetricHeader(DisplayFormat.percent(percentMemory), label: language.text("内存", "Memory"), sortKey: .memory, width: widths.width(for: .memory))
             tableMetricHeader(diskBusyLabel, label: language.text("磁盘", "Disk"), sortKey: .disk, width: widths.width(for: .disk))
@@ -112,7 +109,10 @@ struct ProcessesPageView: View {
 
     private var networkBusyLabel: String {
         let total = monitor.networks.reduce(UInt64(0)) { $0 + $1.sendBytesPerSecond + $1.receiveBytesPerSecond }
-        return total == 0 ? "0%" : "1%"
+        let linkCapacity = monitor.networks.reduce(UInt64(0)) { $0 + $1.linkSpeedBitsPerSecond }
+        guard linkCapacity > 0 else { return total == 0 ? "0%" : "--" }
+        let percent = min(Double(total) * 8 / Double(linkCapacity) * 100, 100)
+        return DisplayFormat.percent(percent)
     }
 
     private func sectionHeader(_ section: ProcessSectionData, width: CGFloat) -> some View {
@@ -205,7 +205,6 @@ struct ProcessesPageView: View {
     private func processDataRow(_ row: ProcessRowData, rowIndex: Int, widths: ProcessScaledWidths) -> some View {
         HStack(spacing: 0) {
             rowNameCell(row, width: widths.width(for: .name))
-            rowTextCell("", width: widths.width(for: .status))
             rowMetricCell(DisplayFormat.percentWithPrecision(row.cpuPercent, digits: 1), width: widths.width(for: .cpu))
             rowMetricCell(memoryText(for: row), width: widths.width(for: .memory))
             rowMetricCell(diskText(for: row), width: widths.width(for: .disk))
@@ -245,15 +244,6 @@ struct ProcessesPageView: View {
         .trailingDivider(AppTheme.separator(colorScheme))
     }
 
-    private func rowTextCell(_ value: String, width: CGFloat) -> some View {
-        Text(value)
-            .font(.system(size: 13))
-            .lineLimit(1)
-            .padding(.leading, 8)
-            .frame(width: width, height: ProcessColumnLayout.rowHeight, alignment: .leading)
-            .trailingDivider(AppTheme.separator(colorScheme))
-    }
-
     private func localizedImpactText(_ value: String) -> String {
         language.localizeImpact(value)
     }
@@ -267,25 +257,12 @@ struct ProcessesPageView: View {
             .trailingDivider(AppTheme.separator(colorScheme))
     }
 
-    private func sortKeyForColumn(_ column: ProcessColumn) -> ProcessSortKey {
-        switch column {
-        case .name: .name
-        case .status: .status
-        case .cpu: .cpu
-        case .memory: .memory
-        case .disk: .disk
-        case .network: .network
-        case .power: .power
-        case .trend: .trend
-        }
-    }
-
     private func changeSort(to key: ProcessSortKey) {
         if sortKey == key {
             ascending.toggle()
         } else {
             sortKey = key
-            ascending = (key == .name || key == .status || key == .power || key == .trend)
+            ascending = (key == .name || key == .power || key == .trend)
         }
     }
 
@@ -431,8 +408,8 @@ struct ProcessesPageView: View {
         case .value:
             return DisplayFormat.throughput(row.diskBytesPerSecond)
         case .percent:
-            let maxValue = max(monitor.disks.map(\.activityPercent).max() ?? 0, 100)
-            let percent = min(Double(row.diskBytesPerSecond) / 4_000_000 * 100, maxValue)
+            let ceiling = max(monitor.disks.map(\.transferChartCeilingBytesPerSecond).max() ?? 0, 4 * 1024 * 1024)
+            let percent = min(Double(row.diskBytesPerSecond) / Double(ceiling) * 100, 100)
             return DisplayFormat.percentWithPrecision(percent, digits: 0)
         }
     }
@@ -452,7 +429,6 @@ struct ProcessesPageView: View {
 
 struct ProcessScaledWidths {
     let name: CGFloat
-    let status: CGFloat
     let cpu: CGFloat
     let memory: CGFloat
     let disk: CGFloat
@@ -462,7 +438,6 @@ struct ProcessScaledWidths {
 
     init(scale: CGFloat) {
         name = ProcessColumnLayout.name * scale
-        status = ProcessColumnLayout.status * scale
         cpu = ProcessColumnLayout.cpu * scale
         memory = ProcessColumnLayout.memory * scale
         disk = ProcessColumnLayout.disk * scale
@@ -474,7 +449,6 @@ struct ProcessScaledWidths {
     fileprivate func width(for column: ProcessColumn) -> CGFloat {
         switch column {
         case .name: name
-        case .status: status
         case .cpu: cpu
         case .memory: memory
         case .disk: disk
@@ -484,7 +458,7 @@ struct ProcessScaledWidths {
         }
     }
 
-    var total: CGFloat { name + status + cpu + memory + disk + network + power + trend }
+    var total: CGFloat { name + cpu + memory + disk + network + power + trend }
 }
 
 struct ProcessIconView: View {

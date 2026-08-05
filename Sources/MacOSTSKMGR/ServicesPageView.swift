@@ -173,7 +173,7 @@ struct ServicesPageView: View {
     }
 
     private func serviceStatusRank(_ status: String) -> Int {
-        switch language.translateServiceStatus(language.localizeServiceStatus(status)) {
+        switch status {
         case "Running": return 0
         case "On demand": return 1
         case "Loaded": return 2
@@ -224,17 +224,15 @@ struct ServicesPageView: View {
     }
 
     private func canStart(_ row: ServiceRowData) -> Bool {
-        let localized = language.localizeServiceStatus(row.status)
-        return localized == "已停止" || localized == "未加载" || localized == "已禁用"
+        row.status == "Stopped" || row.status == "Not loaded" || row.status == "Disabled"
     }
 
     private func canStop(_ row: ServiceRowData) -> Bool {
-        let localized = language.localizeServiceStatus(row.status)
-        return localized == "正在运行" || localized == "按需" || localized == "已加载"
+        row.status == "Running" || row.status == "On demand" || row.status == "Loaded"
     }
 
     private func canRestart(_ row: ServiceRowData) -> Bool {
-        language.localizeServiceStatus(row.status) == "正在运行"
+        row.status == "Running"
     }
 }
 

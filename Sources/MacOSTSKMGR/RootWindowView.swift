@@ -65,7 +65,6 @@ struct RootWindowView: View {
     @State private var activeMenu: MenuKind?
     @State private var alwaysOnTop = false
     @State private var hideWhenMinimized = false
-    @State private var useSmallValues = false
     @State private var collapsedSections: Set<ProcessSectionKind> = []
     @State private var processMemoryDisplayMode: ProcessResourceDisplayMode = .value
     @State private var processDiskDisplayMode: ProcessResourceDisplayMode = .value
@@ -124,6 +123,14 @@ struct RootWindowView: View {
             }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
                 monitor.stop()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didMiniaturizeNotification)) { notification in
+                // Only the main window carries the fullSizeContentView style (panels do not).
+                guard hideWhenMinimized,
+                      let window = notification.object as? NSWindow,
+                      window.styleMask.contains(.fullSizeContentView)
+                else { return }
+                window.orderOut(nil)
             }
     }
 
@@ -218,9 +225,6 @@ struct RootWindowView: View {
                 syncFinderBarCommandState()
             }
             .onChange(of: alwaysOnTop) { _, _ in
-                syncFinderBarCommandState()
-            }
-            .onChange(of: useSmallValues) { _, _ in
                 syncFinderBarCommandState()
             }
             .onChange(of: hideWhenMinimized) { _, _ in
@@ -755,7 +759,7 @@ struct RootWindowView: View {
         case .main(.file):
             return 2
         case .main(.options):
-            return 6
+            return 5
         case .main(.view):
             return 4
         case .optionsSubmenu(.language):
@@ -795,20 +799,17 @@ struct RootWindowView: View {
                 alwaysOnTop.toggle()
                 activeMenu = nil
             case 1:
-                useSmallValues.toggle()
-                activeMenu = nil
-            case 2:
                 hideWhenMinimized.toggle()
                 activeMenu = nil
-            case 3:
+            case 2:
                 activeOptionsSubmenu = .language
                 menuKeyboardContext = .optionsSubmenu(.language)
                 menuKeyboardIndex = 0
-            case 4:
+            case 3:
                 activeOptionsSubmenu = .temperatureUnit
                 menuKeyboardContext = .optionsSubmenu(.temperatureUnit)
                 menuKeyboardIndex = 0
-            case 5:
+            case 4:
                 activeOptionsSubmenu = .menuStyle
                 menuKeyboardContext = .optionsSubmenu(.menuStyle)
                 menuKeyboardIndex = 0
@@ -874,11 +875,11 @@ struct RootWindowView: View {
     private func menuKeyboardMainIndex(for submenu: OptionsSubmenuKind) -> Int {
         switch submenu {
         case .language:
-            return 3
+            return 2
         case .temperatureUnit:
-            return 4
+            return 3
         case .menuStyle:
-            return 5
+            return 4
         }
     }
 
@@ -1090,7 +1091,6 @@ struct RootWindowView: View {
             temperatureUnit: temperatureUnit,
             menuVisualStyle: menuVisualStyle,
             alwaysOnTop: alwaysOnTop,
-            useSmallValues: useSmallValues,
             hideWhenMinimized: hideWhenMinimized,
             refreshSpeed: monitor.refreshSpeed,
             compactMode: compactMode
@@ -1112,8 +1112,6 @@ struct RootWindowView: View {
             NSApp.terminate(nil)
         case .toggleAlwaysOnTop:
             alwaysOnTop.toggle()
-        case .toggleUseSmallValues:
-            useSmallValues.toggle()
         case .toggleHideWhenMinimized:
             hideWhenMinimized.toggle()
         case .refreshNow:
@@ -1316,7 +1314,6 @@ struct RootWindowView: View {
             return max(
                 menuMinimumWidth,
                 checkableMenuRowWidth(language.text("置于顶层(A)", "Always on top(A)")),
-                checkableMenuRowWidth(language.text("使用小值(U)", "Use small values(U)")),
                 checkableMenuRowWidth(language.text("最小化时隐藏(H)", "Hide when minimized(H)")),
                 submenuTriggerWidth(language.text("语言", "Language")),
                 submenuTriggerWidth(language.text("温度单位", "Temperature unit")),
@@ -1388,30 +1385,26 @@ struct RootWindowView: View {
                         alwaysOnTop.toggle()
                         activeMenu = nil
                     }
-                    checkableMenuItem(language.text("使用小值(U)", "Use small values(U)"), checked: useSmallValues, highlighted: isMenuKeyboardFocused(.main(.options), index: 1)) {
-                        useSmallValues.toggle()
-                        activeMenu = nil
-                    }
-                    checkableMenuItem(language.text("最小化时隐藏(H)", "Hide when minimized(H)"), checked: hideWhenMinimized, highlighted: isMenuKeyboardFocused(.main(.options), index: 2)) {
+                    checkableMenuItem(language.text("最小化时隐藏(H)", "Hide when minimized(H)"), checked: hideWhenMinimized, highlighted: isMenuKeyboardFocused(.main(.options), index: 1)) {
                         hideWhenMinimized.toggle()
                         activeMenu = nil
                     }
                     Divider()
                     optionsSubmenuItem(
                         language.text("语言", "Language"),
-                        expanded: activeOptionsSubmenu == .language || isMenuKeyboardFocused(.main(.options), index: 3),
+                        expanded: activeOptionsSubmenu == .language || isMenuKeyboardFocused(.main(.options), index: 2),
                         action: { activateOptionsSubmenu(.language) },
                         onParentHover: { setOptionsSubmenuParentHover(.language, hovering: $0) }
                     )
                     optionsSubmenuItem(
                         language.text("温度单位", "Temperature unit"),
-                        expanded: activeOptionsSubmenu == .temperatureUnit || isMenuKeyboardFocused(.main(.options), index: 4),
+                        expanded: activeOptionsSubmenu == .temperatureUnit || isMenuKeyboardFocused(.main(.options), index: 3),
                         action: { activateOptionsSubmenu(.temperatureUnit) },
                         onParentHover: { setOptionsSubmenuParentHover(.temperatureUnit, hovering: $0) }
                     )
                     optionsSubmenuItem(
                         language.text("菜单风格", "Menu style"),
-                        expanded: activeOptionsSubmenu == .menuStyle || isMenuKeyboardFocused(.main(.options), index: 5),
+                        expanded: activeOptionsSubmenu == .menuStyle || isMenuKeyboardFocused(.main(.options), index: 4),
                         action: { activateOptionsSubmenu(.menuStyle) },
                         onParentHover: { setOptionsSubmenuParentHover(.menuStyle, hovering: $0) }
                     )
@@ -1753,11 +1746,11 @@ struct RootWindowView: View {
     private func optionsSubmenuYOffset(for kind: OptionsSubmenuKind) -> CGFloat {
         switch kind {
         case .language:
-            return submenuTopOffset(rowIndex: 3, dividerCountBefore: 1)
+            return submenuTopOffset(rowIndex: 2, dividerCountBefore: 1)
         case .temperatureUnit:
-            return submenuTopOffset(rowIndex: 4, dividerCountBefore: 1)
+            return submenuTopOffset(rowIndex: 3, dividerCountBefore: 1)
         case .menuStyle:
-            return submenuTopOffset(rowIndex: 5, dividerCountBefore: 1)
+            return submenuTopOffset(rowIndex: 4, dividerCountBefore: 1)
         }
     }
 
@@ -1952,7 +1945,10 @@ struct RootWindowView: View {
                 powerImpact: "",
                 trend: "",
                 threadCount: info.threadCount,
-                openFiles: info.openFiles
+                openFiles: info.openFiles,
+                neuralFootprintBytes: info.neuralFootprintBytes,
+                ipc: info.cycles > 0 ? Double(info.instructions) / Double(info.cycles) : 0,
+                pCoreCPUFraction: info.totalCPUTime > 0 ? Double(info.userPTime) / Double(info.totalCPUTime) : 0
             )
         }
         return nil
@@ -2034,6 +2030,8 @@ struct RootWindowView: View {
             "PID: \(row.pid)",
             "CPU: \(DisplayFormat.percentWithPrecision(row.cpuPercent, digits: 1))",
             language.text("内存", "Memory") + ": \(DisplayFormat.memory(row.memoryBytes))",
+            language.text("神经内存", "Neural memory") + ": \(DisplayFormat.memory(row.neuralFootprintBytes))",
+            "IPC: \(DisplayFormat.ipc(row.ipc))",
             language.text("磁盘", "Disk") + ": \(DisplayFormat.throughput(row.diskBytesPerSecond))",
             language.text("网络", "Network") + ": \(row.networkText)",
             language.text("电源使用情况", "Power usage") + ": \(row.powerImpact)"
@@ -2233,11 +2231,6 @@ struct RootWindowView: View {
             alwaysOnTop.toggle()
         } label: {
             nativeCheckmarkLabel(language.text("置于顶层", "Always on top"), checked: alwaysOnTop)
-        }
-        Button {
-            useSmallValues.toggle()
-        } label: {
-            nativeCheckmarkLabel(language.text("使用小值", "Use small values"), checked: useSmallValues)
         }
         Button {
             hideWhenMinimized.toggle()

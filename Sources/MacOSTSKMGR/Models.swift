@@ -11,7 +11,7 @@ enum AppLanguage: String, CaseIterable, Identifiable {
 
     static func defaultFromSystem() -> AppLanguage {
         let preferredLanguage = Locale.preferredLanguages.first?.lowercased() ?? ""
-        return preferredLanguage.hasPrefix("zh-hans") ? .chinese : .english
+        return preferredLanguage.hasPrefix("zh") ? .chinese : .english
     }
 
     func text(_ chinese: String, _ english: String) -> String {
@@ -343,7 +343,6 @@ final class FinderBarCommandState: ObservableObject {
     @Published var temperatureUnit: TemperatureUnit = .celsius
     @Published var menuVisualStyle: MenuVisualStyle = .windowsNT
     @Published var alwaysOnTop = false
-    @Published var useSmallValues = false
     @Published var hideWhenMinimized = false
     @Published var refreshSpeed: RefreshSpeedOption = .normal
     @Published var compactMode = true
@@ -353,7 +352,6 @@ final class FinderBarCommandState: ObservableObject {
         temperatureUnit: TemperatureUnit? = nil,
         menuVisualStyle: MenuVisualStyle? = nil,
         alwaysOnTop: Bool? = nil,
-        useSmallValues: Bool? = nil,
         hideWhenMinimized: Bool? = nil,
         refreshSpeed: RefreshSpeedOption? = nil,
         compactMode: Bool? = nil
@@ -362,7 +360,6 @@ final class FinderBarCommandState: ObservableObject {
         if let temperatureUnit { self.temperatureUnit = temperatureUnit }
         if let menuVisualStyle { self.menuVisualStyle = menuVisualStyle }
         if let alwaysOnTop { self.alwaysOnTop = alwaysOnTop }
-        if let useSmallValues { self.useSmallValues = useSmallValues }
         if let hideWhenMinimized { self.hideWhenMinimized = hideWhenMinimized }
         if let refreshSpeed { self.refreshSpeed = refreshSpeed }
         if let compactMode { self.compactMode = compactMode }
@@ -374,7 +371,6 @@ enum FinderBarCommand: String {
     case showAbout
     case quitApp
     case toggleAlwaysOnTop
-    case toggleUseSmallValues
     case toggleHideWhenMinimized
     case refreshNow
     case expandAll
@@ -592,6 +588,9 @@ struct ProcessRowData: Identifiable {
     let trend: String
     let threadCount: Int
     let openFiles: Int
+    let neuralFootprintBytes: UInt64
+    let ipc: Double
+    let pCoreCPUFraction: Double
 
     var id: Int32 { pid }
 }
@@ -615,11 +614,18 @@ enum ProcessSectionKind: String, CaseIterable, Identifiable, Hashable {
 struct ProcessSectionData: Identifiable {
     let kind: ProcessSectionKind
     let rows: [ProcessRowData]
+    let totalCount: Int
 
     var id: String { kind.id }
 
+    init(kind: ProcessSectionKind, rows: [ProcessRowData], totalCount: Int? = nil) {
+        self.kind = kind
+        self.rows = rows
+        self.totalCount = totalCount ?? rows.count
+    }
+
     func title(in language: AppLanguage) -> String {
-        kind.title(in: language, count: rows.count)
+        kind.title(in: language, count: totalCount)
     }
 }
 
@@ -672,6 +678,8 @@ struct DetailProcessRowData: Identifiable {
     let cpuPercent: Double
     let memoryBytes: UInt64
     let platform: String
+    let neuralFootprintBytes: UInt64
+    let ipc: Double
 }
 
 enum AppleSiliconCoreTierMode {
@@ -723,6 +731,8 @@ struct CPUState {
     var baseSpeedText: String = "--"
     var performanceCoreSpeedText: String = "--"
     var efficiencyCoreSpeedText: String = "--"
+    var performanceCoreLiveSpeedText: String = "--"
+    var efficiencyCoreLiveSpeedText: String = "--"
     var coreTierMode: AppleSiliconCoreTierMode = .singlePerformanceTier
     var logicalCores: Int = 0
     var physicalCores: Int = 0
@@ -730,7 +740,11 @@ struct CPUState {
     var threadCount: Int = 0
     var openFilesCount: Int = 0
     var uptimeText: String = "0:00:00:00"
+    var packagePowerWatts: Double = 0
+    var eClusterPowerWatts: Double = 0
+    var pClusterPowerWatts: Double = 0
     var history: [Double] = Array(repeating: 0, count: 60)
+    var kernelHistory: [Double] = Array(repeating: 0, count: 60)
     var coreHistories: [[Double]] = []
 }
 
@@ -743,6 +757,21 @@ struct MemoryState {
     var swapUsedBytes: UInt64 = 0
     var appMemoryBytes: UInt64 = 0
     var wiredBytes: UInt64 = 0
+    var pageOutRate: Double = 0
+    var swapOutRate: Double = 0
+    var compressionRate: Double = 0
+    var bandwidthTotalGBs: Double = 0
+    var bandwidthCPUGBs: Double = 0
+    var bandwidthGPUGBs: Double = 0
+    var bandwidthMediaGBs: Double = 0
+    var bandwidthOtherGBs: Double = 0
+    var bandwidthEstimated: Bool = false
+    var bandwidthPeakGBs: Double = 80
+    var historyBandwidthGBs: [Double] = Array(repeating: 0, count: 60)
+    var bandwidthChartCeilingGBs: Double = 80
+    var dramPowerWatts: Double = 0
+    var pressureCritical: Bool = false
+    var bottleneckLabel: String = ""
     var historyPercent: [Double] = Array(repeating: 0, count: 60)
     var historyUsedBytes: [Double] = Array(repeating: 0, count: 60)
     var chartCeilingBytes: Double = 1
@@ -817,6 +846,9 @@ struct GPUState: Identifiable {
     var supportsEngineBreakdown: Bool
     var metalVersion: String
     var openGLVersion: String?
+    var frequencyMHz: Double
+    var powerWatts: Double
+    var mediaBandwidthGBs: Double
     var historyOverall: [Double]
     var history3D: [Double]
     var historyTiler: [Double]
@@ -855,6 +887,7 @@ struct ThermalState {
     var title: String = "Cooling"
     var subtitle: String = "--"
     var statusText: String = "--"
+    var pressureLevel: String = "nominal"
     var currentFanRPM: UInt32 = 0
     var peakFanRPM: UInt32 = 0
     var maximumFanRPM: UInt32 = 6000
@@ -945,6 +978,15 @@ enum DisplayFormat {
             return String(format: "%.1f W", value)
         }
         return String(format: "%.2f W", value)
+    }
+
+    static func gbs(_ value: Double) -> String {
+        HardwareDisplay.gbs(value)
+    }
+
+    static func ipc(_ value: Double) -> String {
+        guard value > 0 else { return "--" }
+        return String(format: "%.2f", value)
     }
 
     static func throughput(_ bytesPerSecond: UInt64) -> String {
