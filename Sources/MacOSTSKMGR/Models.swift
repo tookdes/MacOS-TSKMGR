@@ -452,6 +452,19 @@ enum ProcessResourceDisplayMode {
     case percent
 }
 
+enum StableSort {
+    static func compare<T: Comparable>(_ lhs: T, _ rhs: T, ascending: Bool) -> Bool? {
+        if lhs == rhs { return nil }
+        return ascending ? lhs < rhs : lhs > rhs
+    }
+
+    static func compareNames(_ lhs: String, _ rhs: String, ascending: Bool) -> Bool? {
+        let order = lhs.localizedStandardCompare(rhs)
+        if order == .orderedSame { return nil }
+        return ascending ? order == .orderedAscending : order == .orderedDescending
+    }
+}
+
 enum ProcessPriorityPreset: CaseIterable {
     case veryLow
     case low
@@ -593,6 +606,45 @@ struct ProcessRowData: Identifiable {
     let pCoreCPUFraction: Double
 
     var id: Int32 { pid }
+
+    func isOrdered(before other: ProcessRowData, sortKey: ProcessSortKey, ascending: Bool) -> Bool {
+        switch sortKey {
+        case .name:
+            if let ordered = StableSort.compareNames(name, other.name, ascending: ascending) {
+                return ordered
+            }
+        case .status:
+            break
+        case .cpu:
+            if let ordered = StableSort.compare(cpuPercent, other.cpuPercent, ascending: ascending) {
+                return ordered
+            }
+        case .memory:
+            if let ordered = StableSort.compare(memoryBytes, other.memoryBytes, ascending: ascending) {
+                return ordered
+            }
+        case .disk:
+            if let ordered = StableSort.compare(diskBytesPerSecond, other.diskBytesPerSecond, ascending: ascending) {
+                return ordered
+            }
+        case .network:
+            if let ordered = StableSort.compare(networkBytesPerSecond, other.networkBytesPerSecond, ascending: ascending) {
+                return ordered
+            }
+        case .power:
+            if let ordered = StableSort.compare(powerUsageWatts, other.powerUsageWatts, ascending: ascending) {
+                return ordered
+            }
+        case .trend:
+            if let ordered = StableSort.compare(powerTrendWatts, other.powerTrendWatts, ascending: ascending) {
+                return ordered
+            }
+        }
+        if pid != other.pid {
+            return pid < other.pid
+        }
+        return name.localizedStandardCompare(other.name) == .orderedAscending
+    }
 }
 
 enum ProcessSectionKind: String, CaseIterable, Identifiable, Hashable {

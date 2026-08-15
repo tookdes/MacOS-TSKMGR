@@ -34,6 +34,7 @@ struct ServicesPageView: View {
     let onOpenDetailsTab: (Int32) -> Void
     @State private var sortKey: ServicesSortKey = .name
     @State private var ascending = true
+    @State private var selectedServiceID: String?
 
     var body: some View {
         GeometryReader { proxy in
@@ -65,6 +66,7 @@ struct ServicesPageView: View {
                             .background(serviceRowBackground(row, rowIndex: index))
                             .contentShape(Rectangle())
                             .onTapGesture {
+                                selectedServiceID = row.id
                                 selectedPID = row.pid
                             }
                             .contextMenu {
@@ -81,26 +83,33 @@ struct ServicesPageView: View {
             .padding(.trailing, ServicesColumnLayout.insetTrailing)
             .onAppear {
                 monitor.refreshServicesNow()
+                syncSelectionFromPID()
+            }
+            .onChange(of: selectedPID) { _, _ in
+                syncSelectionFromPID()
             }
         }
     }
 
     private var sortedRows: [ServiceRowData] {
         monitor.serviceRows.sorted { lhs, rhs in
-            let result: Bool
+            let ordered: Bool?
             switch sortKey {
             case .name:
-                result = lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+                ordered = StableSort.compareNames(lhs.name, rhs.name, ascending: ascending)
             case .pid:
-                result = (lhs.pid ?? -1) < (rhs.pid ?? -1)
+                ordered = StableSort.compare(lhs.pid ?? -1, rhs.pid ?? -1, ascending: ascending)
             case .description:
-                result = lhs.serviceDescription.localizedStandardCompare(rhs.serviceDescription) == .orderedAscending
+                ordered = StableSort.compareNames(lhs.serviceDescription, rhs.serviceDescription, ascending: ascending)
             case .status:
-                result = serviceStatusRank(lhs.status) < serviceStatusRank(rhs.status)
+                ordered = StableSort.compare(serviceStatusRank(lhs.status), serviceStatusRank(rhs.status), ascending: ascending)
             case .group:
-                result = lhs.group.localizedStandardCompare(rhs.group) == .orderedAscending
+                ordered = StableSort.compareNames(lhs.group, rhs.group, ascending: ascending)
             }
-            return ascending ? result : !result
+            if let ordered {
+                return ordered
+            }
+            return lhs.id.localizedStandardCompare(rhs.id) == .orderedAscending
         }
     }
 
@@ -157,10 +166,17 @@ struct ServicesPageView: View {
     }
 
     private func serviceRowBackground(_ row: ServiceRowData, rowIndex: Int) -> Color {
-        if let pid = row.pid, selectedPID == pid {
+        if selectedServiceID == row.id || (row.pid != nil && selectedPID == row.pid) {
             return AppTheme.selectedRow(colorScheme)
         }
         return rowIndex.isMultiple(of: 2) ? AppTheme.rowEven(colorScheme) : AppTheme.rowOdd(colorScheme)
+    }
+
+    private func syncSelectionFromPID() {
+        guard let selectedPID else { return }
+        if let row = monitor.serviceRows.first(where: { $0.pid == selectedPID }) {
+            selectedServiceID = row.id
+        }
     }
 
     private func scaledWidths(for availableWidth: CGFloat) -> ServicesScaledWidths {
@@ -203,8 +219,10 @@ struct ServicesPageView: View {
 
             Divider()
 
-            Button(language.text("打开服务", "Open service")) {
+            Button(language.text("转到详细信息", "Go to details")) {
                 if let pid = row.pid {
+                    selectedServiceID = row.id
+                    selectedPID = pid
                     onOpenDetailsTab(pid)
                 }
             }
@@ -213,13 +231,6 @@ struct ServicesPageView: View {
             Button(language.text("在线搜索", "Search online")) {
                 onSearchWeb(row.name)
             }
-
-            Button(language.text("转到详细信息", "Go to details")) {
-                if let pid = row.pid {
-                    onOpenDetailsTab(pid)
-                }
-            }
-            .disabled(row.pid == nil)
         }
     }
 

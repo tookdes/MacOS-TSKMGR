@@ -78,7 +78,7 @@ struct UsersPageView: View {
                                 .foregroundStyle(Color(red: 0.16, green: 0.34, blue: 0.77))
                                 .padding(.horizontal, 10)
                                 .frame(width: widths.user, height: UsersColumnLayout.rowHeight, alignment: .leading)
-                                .trailingDivider(Color.black.opacity(0.08))
+                                .trailingDivider(AppTheme.separator(colorScheme))
 
                                 rowCell(DisplayFormat.percentWithPrecision(totalCPU, digits: 1), width: widths.cpu)
                                 rowCell(summaryMemoryText(totalMemory), width: widths.memory)
@@ -102,7 +102,7 @@ struct UsersPageView: View {
                                     }
                                     .padding(.horizontal, 10)
                                     .frame(width: widths.user, height: UsersColumnLayout.rowHeight, alignment: .leading)
-                                    .trailingDivider(Color.black.opacity(0.08))
+                                    .trailingDivider(AppTheme.separator(colorScheme))
 
                                     rowCell(DisplayFormat.percentWithPrecision(row.cpuPercent, digits: 1), width: widths.cpu)
                                     rowCell(memoryText(for: row), width: widths.memory)
@@ -133,20 +133,20 @@ struct UsersPageView: View {
 
     private var sortedRows: [ProcessRowData] {
         monitor.currentUserAppRows.sorted { lhs, rhs in
-            let result: Bool
+            let processKey: ProcessSortKey
             switch sortKey {
             case .user:
-                result = lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+                processKey = .name
             case .cpu:
-                result = lhs.cpuPercent < rhs.cpuPercent
+                processKey = .cpu
             case .memory:
-                result = lhs.memoryBytes < rhs.memoryBytes
+                processKey = .memory
             case .disk:
-                result = lhs.diskBytesPerSecond < rhs.diskBytesPerSecond
+                processKey = .disk
             case .network:
-                result = lhs.networkBytesPerSecond < rhs.networkBytesPerSecond
+                processKey = .network
             }
-            return ascending ? result : !result
+            return lhs.isOrdered(before: rhs, sortKey: processKey, ascending: ascending)
         }
     }
 
@@ -251,26 +251,26 @@ struct UsersPageView: View {
 
             Menu(language.text("资源值", "Resource values")) {
                 Menu(language.text("内存", "Memory")) {
-                    Button(language.text("百分比", "Percent")) {
+                    resourceValueButton(language.text("百分比", "Percent"), selected: memoryDisplayMode == .percent) {
                         memoryDisplayMode = .percent
                     }
-                    Button(language.text("值", "Values")) {
+                    resourceValueButton(language.text("值", "Values"), selected: memoryDisplayMode == .value) {
                         memoryDisplayMode = .value
                     }
                 }
                 Menu(language.text("磁盘", "Disk")) {
-                    Button(language.text("百分比", "Percent")) {
+                    resourceValueButton(language.text("百分比", "Percent"), selected: diskDisplayMode == .percent) {
                         diskDisplayMode = .percent
                     }
-                    Button(language.text("值", "Values")) {
+                    resourceValueButton(language.text("值", "Values"), selected: diskDisplayMode == .value) {
                         diskDisplayMode = .value
                     }
                 }
                 Menu(language.text("网络", "Network")) {
-                    Button(language.text("百分比", "Percent")) {
+                    resourceValueButton(language.text("百分比", "Percent"), selected: networkDisplayMode == .percent) {
                         networkDisplayMode = .percent
                     }
-                    Button(language.text("值", "Values")) {
+                    resourceValueButton(language.text("值", "Values"), selected: networkDisplayMode == .value) {
                         networkDisplayMode = .value
                     }
                 }
@@ -298,6 +298,17 @@ struct UsersPageView: View {
 
             Button(language.text("复制", "Copy")) {
                 onCopyProcessDetails(row)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func resourceValueButton(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            if selected {
+                Label(title, systemImage: "checkmark")
+            } else {
+                Text(title)
             }
         }
     }

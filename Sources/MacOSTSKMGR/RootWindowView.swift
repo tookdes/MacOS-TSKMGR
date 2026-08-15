@@ -54,7 +54,7 @@ struct RootWindowView: View {
     @StateObject private var aboutPanelManager = AboutPanelManager.shared
     private let finderBarCommandState = FinderBarCommandState.shared
     @State private var language: AppLanguage = AppLanguage.defaultFromSystem()
-    @State private var temperatureUnit: TemperatureUnit = .celsius
+    @AppStorage("temperature_unit") private var temperatureUnitRaw: String = TemperatureUnit.celsius.rawValue
     @State private var selectedTab: TaskTab = .processes
     @State private var selectedPerf: PerfSelection = .cpu
     @State private var performanceViewMode: PerformanceViewMode = .full
@@ -63,8 +63,8 @@ struct RootWindowView: View {
     @State private var gpuGraphLayoutMode: GPUGraphLayoutMode = .multiEngine
     @State private var showsKernelTime = false
     @State private var activeMenu: MenuKind?
-    @State private var alwaysOnTop = false
-    @State private var hideWhenMinimized = false
+    @AppStorage("always_on_top") private var alwaysOnTop = false
+    @AppStorage("hide_when_minimized") private var hideWhenMinimized = false
     @State private var collapsedSections: Set<ProcessSectionKind> = []
     @State private var processMemoryDisplayMode: ProcessResourceDisplayMode = .value
     @State private var processDiskDisplayMode: ProcessResourceDisplayMode = .value
@@ -93,6 +93,17 @@ struct RootWindowView: View {
         nonmutating set { menuVisualStyleRawValue = newValue.rawValue }
     }
 
+    private var temperatureUnit: TemperatureUnit {
+        get { TemperatureUnit(rawValue: temperatureUnitRaw) ?? .celsius }
+        nonmutating set { temperatureUnitRaw = newValue.rawValue }
+    }
+
+    private var mainAppWindow: NSWindow? {
+        NSApp.windows.first { window in
+            window.styleMask.contains(.fullSizeContentView) && !(window is NSPanel)
+        } ?? NSApp.keyWindow ?? NSApp.windows.first
+    }
+
     var body: some View {
         lifecycleObservedContent
             .environment(\.appLanguage, language)
@@ -107,6 +118,7 @@ struct RootWindowView: View {
                 let mode = currentWindowPresentationMode
                 lastWindowPresentationMode = mode
                 resizeWindowForCurrentMode(animated: false)
+                updateWindowLevel(alwaysOnTop: alwaysOnTop)
             }
             .onAppear {
                 monitor.language = language
@@ -183,7 +195,10 @@ struct RootWindowView: View {
                     selectedProcessSectionKind = nil
                 }
             }
-            .onChange(of: compactMode) { _, _ in
+            .onChange(of: compactMode) { _, isCompact in
+                if isCompact, !compactApplicationRows.contains(where: { $0.pid == selectedProcessPID }) {
+                    selectedProcessPID = compactApplicationRows.first?.pid
+                }
                 exitPerformanceSummaryIfNeeded()
                 updateDiskRefreshPolicy()
                 normalizeKeyboardFocusArea()
@@ -217,8 +232,8 @@ struct RootWindowView: View {
                 aboutPanelManager.update(language: newValue)
                 syncFinderBarCommandState()
             }
-            .onChange(of: temperatureUnit) { _, newValue in
-                monitor.temperatureUnit = newValue
+            .onChange(of: temperatureUnitRaw) { _, newValue in
+                monitor.temperatureUnit = TemperatureUnit(rawValue: newValue) ?? .celsius
                 syncFinderBarCommandState()
             }
             .onChange(of: menuVisualStyleRawValue) { _, _ in
@@ -260,6 +275,7 @@ struct RootWindowView: View {
                     CompactModeContainer(
                         rows: compactApplicationRows,
                         selectedPID: $selectedProcessPID,
+                        canEndTask: canEndSelectedTask,
                         primaryActionTitle: primaryTaskActionTitle,
                         isMoreDetailsFocused: keyboardFocusArea == .compactMoreDetailsButton,
                         isPrimaryActionFocused: keyboardFocusArea == .compactPrimaryActionButton,
@@ -397,6 +413,16 @@ struct RootWindowView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
+            }
+
+            if menuVisualStyle == .windowsNT, activeMenu != nil {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        activeMenu = nil
+                    }
+                    .padding(.top, 58)
+                    .zIndex(9)
             }
 
             if menuVisualStyle == .windowsNT, let activeMenu {
@@ -592,10 +618,6 @@ struct RootWindowView: View {
                 moveCompactSelection(step: -1)
             case .moveDown:
                 moveCompactSelection(step: 1)
-            case .moveLeft:
-                cycleSelectedTab(step: -1)
-            case .moveRight:
-                cycleSelectedTab(step: 1)
             case .activatePrimary, .activateSecondary:
                 toggleCompactMode()
             default:
@@ -603,10 +625,6 @@ struct RootWindowView: View {
             }
         case .compactMoreDetailsButton:
             switch command {
-            case .moveLeft:
-                cycleSelectedTab(step: -1)
-            case .moveRight:
-                cycleSelectedTab(step: 1)
             case .moveUp, .back:
                 keyboardFocusArea = .compactList
             case .activatePrimary, .activateSecondary:
@@ -616,10 +634,6 @@ struct RootWindowView: View {
             }
         case .compactPrimaryActionButton:
             switch command {
-            case .moveLeft:
-                cycleSelectedTab(step: -1)
-            case .moveRight:
-                cycleSelectedTab(step: 1)
             case .moveUp, .back:
                 keyboardFocusArea = .compactList
             case .activatePrimary, .activateSecondary:
@@ -641,9 +655,15 @@ struct RootWindowView: View {
             case .moveDown:
                 movePerformanceSelection(step: 1)
             case .moveLeft:
-                cycleSelectedTab(step: -1)
+                if performanceViewMode == .full {
+                    cycleSelectedTab(step: -1)
+                }
             case .moveRight:
-                cycleSelectedTab(step: 1)
+                if performanceViewMode == .full {
+                    cycleSelectedTab(step: 1)
+                } else if performanceViewMode == .detailSummary {
+                    keyboardFocusArea = .performanceDetail
+                }
             case .activatePrimary, .activateSecondary:
                 if performanceViewMode != .summary {
                     keyboardFocusArea = .performanceDetail
@@ -654,9 +674,15 @@ struct RootWindowView: View {
         case .performanceDetail:
             switch command {
             case .moveLeft:
-                cycleSelectedTab(step: -1)
+                if performanceViewMode == .full {
+                    cycleSelectedTab(step: -1)
+                } else {
+                    keyboardFocusArea = .performanceSidebar
+                }
             case .moveRight:
-                cycleSelectedTab(step: 1)
+                if performanceViewMode == .full {
+                    cycleSelectedTab(step: 1)
+                }
             default:
                 break
             }
@@ -1000,26 +1026,7 @@ struct RootWindowView: View {
     }
 
     private func compareProcessRowsForKeyboard(_ lhs: ProcessRowData, _ rhs: ProcessRowData) -> Bool {
-        let result: Bool
-        switch processSortKey {
-        case .name:
-            result = lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-        case .status:
-            result = true
-        case .cpu:
-            result = lhs.cpuPercent < rhs.cpuPercent
-        case .memory:
-            result = lhs.memoryBytes < rhs.memoryBytes
-        case .disk:
-            result = lhs.diskBytesPerSecond < rhs.diskBytesPerSecond
-        case .network:
-            result = lhs.networkBytesPerSecond < rhs.networkBytesPerSecond
-        case .power:
-            result = lhs.powerUsageWatts < rhs.powerUsageWatts
-        case .trend:
-            result = lhs.powerTrendWatts < rhs.powerTrendWatts
-        }
-        return processSortAscending ? result : !result
+        lhs.isOrdered(before: rhs, sortKey: processSortKey, ascending: processSortAscending)
     }
 
     private func updateFinderBarForCompactMode() {
@@ -1229,12 +1236,12 @@ struct RootWindowView: View {
     }
 
     private func menuXOffset(for menu: MenuKind) -> CGFloat {
-        let baseX: CGFloat = 14
-        let chromeMenuSpacing: CGFloat = 16
-        let chromeButtonHorizontalPadding: CGFloat = 4
+        let baseX: CGFloat = 10
+        let chromeMenuSpacing: CGFloat = 14
+        let chromeButtonHorizontalPadding: CGFloat = 16
 
         func chromeButtonWidth(_ title: String) -> CGFloat {
-            ceil(textWidth(title, size: 14) + chromeButtonHorizontalPadding)
+            ceil(textWidth(title, size: 13) + chromeButtonHorizontalPadding)
         }
 
         let fileWidth = chromeButtonWidth(language.text("文件(F)", "File(F)"))
@@ -1252,14 +1259,14 @@ struct RootWindowView: View {
 
     private var menuRowHeight: CGFloat { 28 }
     private var menuDividerHeight: CGFloat { 1 }
-    private var submenuGap: CGFloat { 0 }
-    private var menuHorizontalPadding: CGFloat { 10 }
-    private var menuItemSpacing: CGFloat { 8 }
+    private var submenuGap: CGFloat { 4 }
+    private var menuHorizontalPadding: CGFloat { 8 }
+    private var menuItemSpacing: CGFloat { 6 }
     private var menuLeadingIconWidth: CGFloat { 12 }
     private var menuChevronWidth: CGFloat { 10 }
-    private var menuTrailingInset: CGFloat { 12 }
-    private var menuMinimumWidth: CGFloat { 120 }
-    private var menuWidthSlack: CGFloat { 22 }
+    private var menuTrailingInset: CGFloat { 8 }
+    private var menuMinimumWidth: CGFloat { 108 }
+    private var menuWidthSlack: CGFloat { 4 }
 
     private func submenuTopOffset(rowIndex: Int, dividerCountBefore: Int = 0) -> CGFloat {
         (CGFloat(rowIndex) * menuRowHeight) + (CGFloat(dividerCountBefore) * menuDividerHeight) - 1
@@ -1770,7 +1777,7 @@ struct RootWindowView: View {
     }
 
     private func updateWindowLevel(alwaysOnTop: Bool) {
-        guard let window = NSApp.keyWindow ?? NSApp.windows.first else { return }
+        guard let window = mainAppWindow else { return }
         window.level = alwaysOnTop ? .floating : .normal
     }
 
@@ -1803,7 +1810,7 @@ struct RootWindowView: View {
     }
 
     private func resizeWindowForCurrentMode(animated: Bool) {
-        guard let window = NSApp.keyWindow ?? NSApp.windows.first else {
+        guard let window = mainAppWindow else {
             compactTransitionInProgress = false
             return
         }
@@ -1846,11 +1853,11 @@ struct RootWindowView: View {
     }
 
     private func updateWindowTrafficLights() {
-        guard let window = NSApp.keyWindow ?? NSApp.windows.first else { return }
-        let shouldHide = selectedTab == .performance && performanceViewMode == .summary
-        window.standardWindowButton(.closeButton)?.isHidden = shouldHide
-        window.standardWindowButton(.miniaturizeButton)?.isHidden = shouldHide
-        window.standardWindowButton(.zoomButton)?.isHidden = shouldHide
+        guard let window = mainAppWindow else { return }
+        let shouldHideExtras = selectedTab == .performance && performanceViewMode == .summary
+        window.standardWindowButton(.closeButton)?.isHidden = false
+        window.standardWindowButton(.miniaturizeButton)?.isHidden = shouldHideExtras
+        window.standardWindowButton(.zoomButton)?.isHidden = shouldHideExtras
     }
 
     private func endSelectedTask() {
@@ -2109,11 +2116,7 @@ struct RootWindowView: View {
     }
 
     private func nativeMenuBarLabel(_ title: String) -> some View {
-        Text(title)
-            .font(.system(size: 14))
-            .foregroundStyle(AppTheme.primaryText(colorScheme))
-            .padding(.horizontal, 4)
-            .frame(height: 24)
+        ChromeMenuTitle(title: title)
     }
 
     private var nativeWindowChrome: some View {
@@ -2136,27 +2139,15 @@ struct RootWindowView: View {
             .frame(height: 30)
 
             HStack(spacing: 14) {
-                Menu {
+                nativeChromeMenu(language.text("文件(F)", "File(F)")) {
                     nativeFileMenuContent
-                } label: {
-                    nativeMenuBarLabel(language.text("文件", "File"))
                 }
-                .menuStyle(.borderlessButton)
-
-                Menu {
+                nativeChromeMenu(language.text("选项(O)", "Options(O)")) {
                     nativeOptionsMenuContent
-                } label: {
-                    nativeMenuBarLabel(language.text("选项", "Options"))
                 }
-                .menuStyle(.borderlessButton)
-
-                Menu {
+                nativeChromeMenu(language.text("查看(V)", "View(V)")) {
                     nativeViewMenuContent
-                } label: {
-                    nativeMenuBarLabel(language.text("查看", "View"))
                 }
-                .menuStyle(.borderlessButton)
-
                 Spacer()
             }
             .padding(.horizontal, 10)
@@ -2208,6 +2199,16 @@ struct RootWindowView: View {
                 .fill(AppTheme.separator(colorScheme))
                 .frame(height: 1)
         }
+    }
+
+    private func nativeChromeMenu<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        Menu(content: content) {
+            nativeMenuBarLabel(title)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .buttonStyle(.plain)
+        .fixedSize()
     }
 
     @ViewBuilder
@@ -2300,6 +2301,27 @@ enum MenuKind {
     case view
 }
 
+private struct ChromeMenuTitle: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let title: String
+    var isActive = false
+    @State private var hovering = false
+
+    var body: some View {
+        Text(title)
+            .font(.system(size: 13))
+            .foregroundStyle(AppTheme.primaryText(colorScheme))
+            .padding(.horizontal, 8)
+            .frame(height: 22)
+            .background(
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(isActive || hovering ? AppTheme.menuHighlight(colorScheme) : Color.clear)
+            )
+            .onHover { hovering = $0 }
+            .contentShape(Rectangle())
+    }
+}
+
 struct WindowSurfaceBackground: View {
     @Environment(\.colorScheme) private var colorScheme
     var body: some View {
@@ -2358,7 +2380,7 @@ struct WindowChromeView: View {
             .padding(.horizontal, 10)
             .frame(height: 30)
 
-            HStack(spacing: 16) {
+            HStack(spacing: 14) {
                 chromeButton(language.text("文件(F)", "File(F)"), menu: .file)
                 chromeButton(language.text("选项(O)", "Options(O)"), menu: .options)
                 chromeButton(language.text("查看(V)", "View(V)"), menu: .view)
@@ -2423,19 +2445,13 @@ struct WindowChromeView: View {
                 activeMenu = menu
             }
         } label: {
-            Text(title)
-                .frame(height: 22)
-                .padding(.horizontal, 2)
-                .background(activeMenu == menu ? AppTheme.menuHighlight(colorScheme) : Color.clear)
-                .interactiveHitTarget()
+            ChromeMenuTitle(title: title, isActive: activeMenu == menu)
                 .onHover { hovering in
                     guard hovering, activeMenu != nil, activeMenu != menu else { return }
                     activeMenu = menu
                 }
         }
         .buttonStyle(.plain)
-        .font(.system(size: 14))
-        .foregroundStyle(AppTheme.primaryText(colorScheme))
     }
 }
 
@@ -2493,7 +2509,7 @@ struct FooterBarView: View {
             }
             .buttonStyle(.plain)
 
-            Button(language.text("打开资源监视器", "Open Activity Monitor")) {
+            Button(language.text("打开活动监视器", "Open Activity Monitor")) {
                 NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app"))
             }
                 .buttonStyle(.plain)
@@ -2593,6 +2609,7 @@ struct CompactApplicationsView: View {
 struct CompactModeContainer: View {
     let rows: [ProcessRowData]
     @Binding var selectedPID: Int32?
+    let canEndTask: Bool
     let primaryActionTitle: String
     let isMoreDetailsFocused: Bool
     let isPrimaryActionFocused: Bool
@@ -2605,7 +2622,7 @@ struct CompactModeContainer: View {
             CompactApplicationsView(rows: rows, selectedPID: $selectedPID)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             CompactModeFooter(
-                canEndTask: selectedPID != nil,
+                canEndTask: canEndTask,
                 primaryActionTitle: primaryActionTitle,
                 isMoreDetailsFocused: isMoreDetailsFocused,
                 isPrimaryActionFocused: isPrimaryActionFocused,
@@ -2750,6 +2767,7 @@ struct NewTaskPanelView: View {
                     .font(.system(size: 14))
                 TextField("", text: $command)
                     .textFieldStyle(.roundedBorder)
+                    .onSubmit { runTask() }
                 Button(language.text("浏览(B)...", "Browse(B)...")) { browse() }
                     .buttonStyle(.bordered)
             }
@@ -2784,7 +2802,7 @@ struct NewTaskPanelView: View {
             }
         }
         .padding(18)
-        .frame(width: 480, height: 240, alignment: .topLeading)
+        .frame(width: 480, alignment: .topLeading)
     }
 
     private func browse() {
@@ -2802,6 +2820,7 @@ struct NewTaskPanelView: View {
     private func runTask() {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        if useAdmin && password.isEmpty { return }
         errorMessage = ""
         isRunning = true
         let admin = useAdmin
@@ -2828,7 +2847,7 @@ struct NewTaskPanelView: View {
 @MainActor
 final class NewTaskPanelManager: ObservableObject {
     private var panel: NSPanel?
-    private let panelSize = NSSize(width: 480, height: 286)
+    private let panelSize = NSSize(width: 480, height: 330)
 
     func show(language: AppLanguage) {
         if panel == nil {

@@ -106,19 +106,34 @@ struct DetailsPageView: View {
 
     private var sortedRows: [DetailProcessRowData] {
         monitor.detailProcessRows.sorted { lhs, rhs in
-            let result: Bool
+            let ordered: Bool?
             switch sortKey {
-            case .name: result = lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-            case .pid: result = lhs.pid < rhs.pid
-            case .status: result = lhs.status.localizedStandardCompare(rhs.status) == .orderedAscending
-            case .user: result = lhs.userName.localizedStandardCompare(rhs.userName) == .orderedAscending
-            case .cpu: result = lhs.cpuPercent < rhs.cpuPercent
-            case .memory: result = lhs.memoryBytes < rhs.memoryBytes
-            case .neural: result = lhs.neuralFootprintBytes < rhs.neuralFootprintBytes
-            case .ipc: result = lhs.ipc < rhs.ipc
-            case .platform: result = lhs.platform.localizedStandardCompare(rhs.platform) == .orderedAscending
-        }
-        return ascending ? result : !result
+            case .name:
+                ordered = StableSort.compareNames(lhs.name, rhs.name, ascending: ascending)
+            case .pid:
+                ordered = StableSort.compare(lhs.pid, rhs.pid, ascending: ascending)
+            case .status:
+                ordered = StableSort.compareNames(lhs.status, rhs.status, ascending: ascending)
+            case .user:
+                ordered = StableSort.compareNames(lhs.userName, rhs.userName, ascending: ascending)
+            case .cpu:
+                ordered = StableSort.compare(lhs.cpuPercent, rhs.cpuPercent, ascending: ascending)
+            case .memory:
+                ordered = StableSort.compare(lhs.memoryBytes, rhs.memoryBytes, ascending: ascending)
+            case .neural:
+                ordered = StableSort.compare(lhs.neuralFootprintBytes, rhs.neuralFootprintBytes, ascending: ascending)
+            case .ipc:
+                ordered = StableSort.compare(lhs.ipc, rhs.ipc, ascending: ascending)
+            case .platform:
+                ordered = StableSort.compareNames(lhs.platform, rhs.platform, ascending: ascending)
+            }
+            if let ordered {
+                return ordered
+            }
+            if lhs.pid != rhs.pid {
+                return lhs.pid < rhs.pid
+            }
+            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
         }
     }
 

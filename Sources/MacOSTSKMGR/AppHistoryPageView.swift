@@ -47,6 +47,8 @@ struct AppHistoryPageView: View {
     @State private var sortKey: AppHistorySortKey = .cpuTime
     @State private var ascending = false
     @State private var selectedRowID: String?
+    @State private var hoveredSortKey: AppHistorySortKey?
+    @State private var confirmClearHistory = false
 
     var body: some View {
         GeometryReader { proxy in
@@ -58,11 +60,22 @@ struct AppHistoryPageView: View {
                         .font(.system(size: 14))
                         .foregroundStyle(AppTheme.primaryText(colorScheme))
                     Button(language.text("删除使用情况历史记录", "Delete usage history")) {
-                        monitor.clearAppHistory()
+                        confirmClearHistory = true
                     }
                     .buttonStyle(.plain)
                     .font(.system(size: 14))
                     .foregroundStyle(Color(red: 0.13, green: 0.36, blue: 0.82))
+                    .confirmationDialog(
+                        language.text("删除使用情况历史记录？", "Delete usage history?"),
+                        isPresented: $confirmClearHistory
+                    ) {
+                        Button(language.text("删除", "Delete"), role: .destructive) {
+                            monitor.clearAppHistory()
+                        }
+                        Button(language.text("取消", "Cancel"), role: .cancel) {}
+                    } message: {
+                        Text(language.text("当前帐户的应用历史记录将被清空。", "Usage history for the current account will be cleared."))
+                    }
                 }
                 .frame(width: widths.total, alignment: .leading)
                 .padding(.bottom, 10)
@@ -99,6 +112,7 @@ struct AppHistoryPageView: View {
                                 Button(language.text("属性", "Properties")) {
                                     onShowProperties(row)
                                 }
+                                .disabled(row.path.isEmpty)
                             }
                         }
                     }
@@ -114,18 +128,21 @@ struct AppHistoryPageView: View {
 
     private var sortedRows: [AppHistoryRowData] {
         monitor.appHistoryRows.sorted { lhs, rhs in
-            let result: Bool
+            let ordered: Bool?
             switch sortKey {
             case .name:
-                result = lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+                ordered = StableSort.compareNames(lhs.name, rhs.name, ascending: ascending)
             case .cpuTime:
-                result = lhs.cpuSeconds < rhs.cpuSeconds
+                ordered = StableSort.compare(lhs.cpuSeconds, rhs.cpuSeconds, ascending: ascending)
             case .network:
-                result = lhs.networkBytes < rhs.networkBytes
+                ordered = StableSort.compare(lhs.networkBytes, rhs.networkBytes, ascending: ascending)
             case .meteredNetwork:
-                result = lhs.meteredNetworkBytes < rhs.meteredNetworkBytes
+                ordered = StableSort.compare(lhs.meteredNetworkBytes, rhs.meteredNetworkBytes, ascending: ascending)
             }
-            return ascending ? result : !result
+            if let ordered {
+                return ordered
+            }
+            return lhs.id.localizedStandardCompare(rhs.id) == .orderedAscending
         }
     }
 
@@ -146,17 +163,21 @@ struct AppHistoryPageView: View {
                     Image(systemName: ascending ? "arrow.up" : "arrow.down")
                         .font(.system(size: 9, weight: .bold))
                         .foregroundStyle(.secondary)
-                } else {
+                } else if hoveredSortKey == sortKey {
                     Image(systemName: "arrow.up.arrow.down")
                         .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(.secondary.opacity(0.45))
+                        .foregroundStyle(.secondary.opacity(0.7))
                 }
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 10)
             .frame(width: width, height: AppHistoryColumnLayout.headerHeight, alignment: alignLeading ? .leading : .center)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .onHover { hovering in
+            hoveredSortKey = hovering ? sortKey : nil
+        }
         .trailingDivider(AppTheme.separator(colorScheme))
     }
 

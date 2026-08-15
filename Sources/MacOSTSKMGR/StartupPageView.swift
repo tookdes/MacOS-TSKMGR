@@ -101,18 +101,21 @@ struct StartupPageView: View {
 
     private var sortedRows: [StartupItemRowData] {
         monitor.startupRows.sorted { lhs, rhs in
-            let result: Bool
+            let ordered: Bool?
             switch sortKey {
             case .name:
-                result = lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+                ordered = StableSort.compareNames(lhs.name, rhs.name, ascending: ascending)
             case .publisher:
-                result = lhs.publisher.localizedStandardCompare(rhs.publisher) == .orderedAscending
+                ordered = StableSort.compareNames(lhs.publisher, rhs.publisher, ascending: ascending)
             case .status:
-                result = lhs.status.localizedStandardCompare(rhs.status) == .orderedAscending
+                ordered = StableSort.compareNames(lhs.status, rhs.status, ascending: ascending)
             case .impact:
-                result = lhs.startupImpact.localizedStandardCompare(rhs.startupImpact) == .orderedAscending
+                ordered = StableSort.compareNames(lhs.startupImpact, rhs.startupImpact, ascending: ascending)
             }
-            return ascending ? result : !result
+            if let ordered {
+                return ordered
+            }
+            return lhs.id.localizedStandardCompare(rhs.id) == .orderedAscending
         }
     }
 
@@ -180,7 +183,7 @@ struct StartupPageView: View {
     }
 
     private func isDisabled(_ row: StartupItemRowData) -> Bool {
-        language.localizeStartupStatus(row.status) == "已禁用"
+        row.status == "Disabled"
     }
 
     private func toggleMenuTitle(for row: StartupItemRowData) -> String {

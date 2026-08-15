@@ -55,20 +55,32 @@ struct ProcessesPageView: View {
                 processHeaderRow(widths: widths)
                     .frame(width: widths.total, alignment: .leading)
 
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(sortedSections) { section in
-                            sectionHeader(section, width: widths.total)
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(sortedSections) { section in
+                                sectionHeader(section, width: widths.total)
+                                    .id(section.kind.rawValue)
 
-                            if !collapsedSections.contains(section.kind) {
-                                ForEach(Array(section.rows.enumerated()), id: \.element.id) { index, row in
-                                    processDataRow(row, rowIndex: index, widths: widths)
+                                if !collapsedSections.contains(section.kind) {
+                                    ForEach(Array(section.rows.enumerated()), id: \.element.id) { index, row in
+                                        processDataRow(row, rowIndex: index, widths: widths)
+                                            .id(row.pid)
+                                    }
                                 }
                             }
                         }
+                        .frame(width: widths.total, alignment: .leading)
+                        .padding(.bottom, 16)
                     }
-                    .frame(width: widths.total, alignment: .leading)
-                    .padding(.bottom, 16)
+                    .onChange(of: selectedPID) { _, newValue in
+                        guard let newValue else { return }
+                        proxy.scrollTo(newValue)
+                    }
+                    .onChange(of: selectedSectionKind) { _, newValue in
+                        guard let newValue else { return }
+                        proxy.scrollTo(newValue.rawValue)
+                    }
                 }
             }
             .padding(.top, 8)
@@ -284,26 +296,7 @@ struct ProcessesPageView: View {
     }
 
     private func compareRows(_ lhs: ProcessRowData, _ rhs: ProcessRowData) -> Bool {
-        let result: Bool
-        switch sortKey {
-        case .name:
-            result = lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-        case .status:
-            result = true
-        case .cpu:
-            result = lhs.cpuPercent < rhs.cpuPercent
-        case .memory:
-            result = lhs.memoryBytes < rhs.memoryBytes
-        case .disk:
-            result = lhs.diskBytesPerSecond < rhs.diskBytesPerSecond
-        case .network:
-            result = lhs.networkBytesPerSecond < rhs.networkBytesPerSecond
-        case .power:
-            result = lhs.powerUsageWatts < rhs.powerUsageWatts
-        case .trend:
-            result = lhs.powerTrendWatts < rhs.powerTrendWatts
-        }
-        return ascending ? result : !result
+        lhs.isOrdered(before: rhs, sortKey: sortKey, ascending: ascending)
     }
 
     private func processContextMenu(for row: ProcessRowData) -> some View {
@@ -327,26 +320,26 @@ struct ProcessesPageView: View {
 
             Menu(language.text("资源值", "Resource values")) {
                 Menu(language.text("内存", "Memory")) {
-                    Button(language.text("百分比", "Percent")) {
+                    resourceValueButton(language.text("百分比", "Percent"), selected: memoryDisplayMode == .percent) {
                         memoryDisplayMode = .percent
                     }
-                    Button(language.text("值", "Values")) {
+                    resourceValueButton(language.text("值", "Values"), selected: memoryDisplayMode == .value) {
                         memoryDisplayMode = .value
                     }
                 }
                 Menu(language.text("磁盘", "Disk")) {
-                    Button(language.text("百分比", "Percent")) {
+                    resourceValueButton(language.text("百分比", "Percent"), selected: diskDisplayMode == .percent) {
                         diskDisplayMode = .percent
                     }
-                    Button(language.text("值", "Values")) {
+                    resourceValueButton(language.text("值", "Values"), selected: diskDisplayMode == .value) {
                         diskDisplayMode = .value
                     }
                 }
                 Menu(language.text("网络", "Network")) {
-                    Button(language.text("百分比", "Percent")) {
+                    resourceValueButton(language.text("百分比", "Percent"), selected: networkDisplayMode == .percent) {
                         networkDisplayMode = .percent
                     }
-                    Button(language.text("值", "Values")) {
+                    resourceValueButton(language.text("值", "Values"), selected: networkDisplayMode == .value) {
                         networkDisplayMode = .value
                     }
                 }
@@ -374,6 +367,17 @@ struct ProcessesPageView: View {
 
             Button(language.text("复制", "Copy")) {
                 onCopyProcessDetails(row)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func resourceValueButton(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            if selected {
+                Label(title, systemImage: "checkmark")
+            } else {
+                Text(title)
             }
         }
     }
