@@ -2869,6 +2869,7 @@ extension SystemMonitor {
         guard let system = IOHIDEventSystemClientCreate(kCFAllocatorDefault) else {
             return ([], [])
         }
+        defer { CFReleaseShim(unsafeBitCast(system, to: CFTypeRef.self)) }
 
         let matching = [
             "PrimaryUsagePage": 0xff00,
@@ -2903,9 +2904,11 @@ extension SystemMonitor {
     }
 
     func readDiskTemperatureCelsius() -> Double? {
-        guard let system = IOHIDEventSystemClientCreate(kCFAllocatorDefault),
-              let services = IOHIDEventSystemClientCopyServices(system)?.takeRetainedValue()
-        else {
+        guard let sys = IOHIDEventSystemClientCreate(kCFAllocatorDefault) else {
+            return nil
+        }
+        defer { CFReleaseShim(unsafeBitCast(sys, to: CFTypeRef.self)) }
+        guard let services = IOHIDEventSystemClientCopyServices(sys)?.takeRetainedValue() else {
             return nil
         }
 
