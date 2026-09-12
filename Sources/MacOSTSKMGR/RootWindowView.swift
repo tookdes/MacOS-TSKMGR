@@ -231,6 +231,7 @@ struct RootWindowView: View {
                 networkDetailsPanelManager.updateLanguage(newValue)
                 aboutPanelManager.update(language: newValue)
                 syncFinderBarCommandState()
+                updateFinderBarForCompactMode(language: newValue)
             }
             .onChange(of: temperatureUnitRaw) { _, newValue in
                 monitor.temperatureUnit = TemperatureUnit(rawValue: newValue) ?? .celsius
@@ -1029,9 +1030,13 @@ struct RootWindowView: View {
         lhs.isOrdered(before: rhs, sortKey: processSortKey, ascending: processSortAscending)
     }
 
-    private func updateFinderBarForCompactMode() {
+    private func updateFinderBarForCompactMode(language: AppLanguage? = nil) {
+        let menuLanguage = language ?? self.language
         DispatchQueue.main.async {
-            (NSApp.delegate as? AppDelegate)?.updateFinderBarMenuVisibility(isCompactMode: compactMode)
+            AppDelegate.shared?.updateFinderBarMenuVisibility(
+                isCompactMode: compactMode,
+                language: menuLanguage
+            )
         }
     }
 
@@ -1131,6 +1136,7 @@ struct RootWindowView: View {
             if let value = notification.userInfo?["value"] as? String,
                let nextLanguage = AppLanguage(rawValue: value) {
                 language = nextLanguage
+                updateFinderBarForCompactMode(language: nextLanguage)
             }
         case .setTemperatureUnit:
             if let value = notification.userInfo?["value"] as? String,
