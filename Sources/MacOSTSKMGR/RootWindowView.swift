@@ -87,6 +87,13 @@ struct RootWindowView: View {
     @State private var selectedProcessSectionKind: ProcessSectionKind?
     @State private var processSortKey: ProcessSortKey = .cpu
     @State private var processSortAscending = false
+    @State private var processFilterText = ""
+    @FocusState private var isProcessFilterFocused: Bool
+    @AppStorage("show_process_details_panel") private var showProcessDetailsPanel = true
+    @AppStorage("follow_selected_process") private var followSelectedProcess = false
+    @State private var collapsedHelperPIDs: Set<Int32> = []
+    @State private var selectedProcessStartSeconds: UInt64?
+    @State private var openFilesInspectTarget: ProcessRowData?
 
     private var menuVisualStyle: MenuVisualStyle {
         get { MenuVisualStyle(rawValue: menuVisualStyleRawValue) ?? .windowsNT }
@@ -190,10 +197,14 @@ struct RootWindowView: View {
             .onReceive(NotificationCenter.default.publisher(for: .finderBarCommandTriggered)) { notification in
                 handleFinderBarCommand(notification)
             }
-            .onChange(of: selectedProcessPID) { _, _ in
-                if selectedTab == .processes, selectedProcessPID != nil {
+            .onChange(of: selectedProcessPID) { _, newValue in
+                if selectedTab == .processes, newValue != nil {
                     selectedProcessSectionKind = nil
                 }
+                selectedProcessStartSeconds = newValue.flatMap { monitor.startSeconds(for: $0) }
+            }
+            .onChange(of: monitor.processRefreshTick) { _, _ in
+                reconcileProcessIdentity()
             }
             .onChange(of: compactMode) { _, isCompact in
                 if isCompact, !compactApplicationRows.contains(where: { $0.pid == selectedProcessPID }) {
@@ -263,6 +274,9 @@ struct RootWindowView: View {
             } message: {
                 Text(language.localizeRuntimeMessage(taskActionErrorMessage))
             }
+            .sheet(item: $openFilesInspectTarget) { row in
+                ProcessOpenFilesSheet(pid: row.pid, processName: row.name)
+            }
             .background(keyHandlingLayer)
     }
 
@@ -314,7 +328,10 @@ struct RootWindowView: View {
                         if menuVisualStyle == .windowsNT {
                             WindowChromeView(
                                 selectedTab: $selectedTab,
-                                activeMenu: $activeMenu
+                                activeMenu: $activeMenu,
+                                processFilterText: $processFilterText,
+                                showsProcessFilter: showsProcessFilter,
+                                processFilterFocus: $isProcessFilterFocused
                             )
                         } else {
                             nativeWindowChrome
@@ -326,17 +343,28 @@ struct RootWindowView: View {
                                 ProcessesPageView(
                                     monitor: monitor,
                                     collapsedSections: $collapsedSections,
+                                    collapsedHelpers: $collapsedHelperPIDs,
                                     selectedPID: $selectedProcessPID,
                                     selectedSectionKind: selectedProcessSectionKind,
                                     memoryDisplayMode: $processMemoryDisplayMode,
                                     diskDisplayMode: $processDiskDisplayMode,
                                     networkDisplayMode: $processNetworkDisplayMode,
+                                    filterText: processFilterText,
+                                    showsInspector: showProcessDetailsPanel && !compactMode,
+                                    followSelectedProcess: followSelectedProcess,
+                                    processRefreshTick: monitor.processRefreshTick,
                                     onEndTask: endTask(pid:),
+                                    onEndProcessTree: endProcessTree(pid:),
+                                    onForceQuit: forceQuit(pid:),
                                     onRestartTask: restartProcess,
                                     onRevealInFinder: revealInFinder,
                                     onSearchWeb: searchWeb,
                                     onShowProperties: showProcessProperties,
                                     onCopyProcessDetails: copyProcessDetails,
+                                    onCopyPath: copyProcessPath,
+                                    onCopyCommandLine: copyProcessCommandLine,
+                                    onInspectOpenFiles: inspectOpenFiles,
+                                    onCreateSample: createProcessSample,
                                     onOpenDetailsTab: openDetailsTab,
                                     sortKey: $processSortKey,
                                     ascending: $processSortAscending
@@ -379,14 +407,20 @@ struct RootWindowView: View {
                                     memoryDisplayMode: $processMemoryDisplayMode,
                                     onEndTask: endTask(pid:),
                                     onEndProcessTree: endProcessTree(pid:),
+                                    onForceQuit: forceQuit(pid:),
                                     onRestartTask: restartProcess,
                                     onRevealInFinder: revealInFinder,
                                     onSearchWeb: searchWeb,
                                     onShowProperties: showProcessProperties,
                                     onCopyProcessDetails: copyProcessDetails,
+                                    onCopyPath: copyProcessPath,
+                                    onCopyCommandLine: copyProcessCommandLine,
+                                    onInspectOpenFiles: inspectOpenFiles,
+                                    onCreateSample: createProcessSample,
                                     onOpenDetailsTab: openDetailsTab,
                                     onOpenServicesTab: openServicesTab,
-                                    onSetPriority: setProcessPriority(pid:preset:)
+                                    onSetPriority: setProcessPriority(pid:preset:),
+                                    filterText: processFilterText
                                 )
                             case .services:
                                 ServicesPageView(
@@ -440,9 +474,14 @@ struct RootWindowView: View {
             onAltF: { openMenu(.file) },
             onAltO: { openMenu(.options) },
             onAltV: { openMenu(.view) },
+            onCommandF: {
+                guard showsProcessFilter else { return }
+                isProcessFilterFocused = true
+            },
             onNavigationCommand: handleKeyboardNavigation,
             onControlChanged: { monitor.setTemporarilyPaused($0) },
-            onCommandChanged: { commandKeyPressed = $0 }
+            onCommandChanged: { commandKeyPressed = $0 },
+            claimFirstResponder: !isProcessFilterFocused
         )
     }
 
@@ -455,6 +494,14 @@ struct RootWindowView: View {
 
     private var compactApplicationRows: [ProcessRowData] {
         monitor.processSections.first(where: { $0.kind == .apps })?.rows ?? []
+    }
+
+    private var showsProcessFilter: Bool {
+        !compactMode && (selectedTab == .processes || selectedTab == .details)
+    }
+
+    private var helperParentPIDs: Set<Int32> {
+        Set(monitor.processSections.flatMap(\.rows).filter(\.isParent).map(\.pid))
     }
 
     private func setMenuVisualStyle(_ style: MenuVisualStyle) {
@@ -788,7 +835,7 @@ struct RootWindowView: View {
         case .main(.options):
             return 5
         case .main(.view):
-            return 4
+            return 6
         case .optionsSubmenu(.language):
             return 2
         case .optionsSubmenu(.temperatureUnit):
@@ -853,10 +900,16 @@ struct RootWindowView: View {
                 menuKeyboardContext = .viewSubmenu(.refreshSpeed)
                 menuKeyboardIndex = 0
             case 2:
-                collapsedSections.removeAll()
+                expandAllProcessRows()
                 activeMenu = nil
             case 3:
-                collapsedSections = Set(monitor.processSections.map(\.kind))
+                collapseAllProcessRows()
+                activeMenu = nil
+            case 4:
+                showProcessDetailsPanel.toggle()
+                activeMenu = nil
+            case 5:
+                followSelectedProcess.toggle()
                 activeMenu = nil
             default:
                 break
@@ -945,11 +998,15 @@ struct RootWindowView: View {
 
     private var processKeyboardItems: [ProcessKeyboardItem] {
         var items: [ProcessKeyboardItem] = []
-        for section in sortedProcessSectionsForKeyboard {
-            items.append(.section(section.kind))
-            if !collapsedSections.contains(section.kind) {
-                items.append(contentsOf: section.rows.map { .row(section.kind, $0.pid) })
-            }
+        let visible = ProcessTablePresentation.visibleRows(
+            in: sortedProcessSectionsForKeyboard,
+            collapsedSections: collapsedSections,
+            collapsedHelpers: collapsedHelperPIDs,
+            filter: processFilterText
+        )
+        for item in visible {
+            items.append(.section(item.section.kind))
+            items.append(contentsOf: item.rows.map { .row(item.section.kind, $0.row.pid) })
         }
         return items
     }
@@ -998,7 +1055,20 @@ struct RootWindowView: View {
             if !collapsedSections.contains(kind) {
                 collapsedSections.insert(kind)
             }
-        case .row(let kind, _):
+        case .row(let kind, let pid):
+            if let row = monitor.selfProcessRow(pid: pid) ?? monitor.flattenedProcessRow(pid: pid),
+               let parentPID = row.parentPID,
+               monitor.processSections.contains(where: { $0.rows.contains(where: { $0.pid == parentPID }) }) {
+                selectedProcessPID = parentPID
+                return
+            }
+            if let row = monitor.processSections.flatMap({ $0.rows }).first(where: { $0.pid == pid }),
+               row.isParent,
+               processFilterText.isEmpty,
+               !collapsedHelperPIDs.contains(pid) {
+                collapsedHelperPIDs.insert(pid)
+                return
+            }
             selectedProcessSectionKind = kind
             selectedProcessPID = nil
         }
@@ -1014,7 +1084,15 @@ struct RootWindowView: View {
                 collapsedSections.insert(kind)
             }
         case .row(_, let pid):
-            openDetailsTab(pid)
+            if let row = monitor.processSections.flatMap({ $0.rows }).first(where: { $0.pid == pid }), row.isParent {
+                if collapsedHelperPIDs.contains(pid) {
+                    collapsedHelperPIDs.remove(pid)
+                } else {
+                    collapsedHelperPIDs.insert(pid)
+                }
+            } else {
+                openDetailsTab(pid)
+            }
         }
     }
 
@@ -1129,9 +1207,9 @@ struct RootWindowView: View {
         case .refreshNow:
             monitor.refreshNow()
         case .expandAll:
-            collapsedSections.removeAll()
+            expandAllProcessRows()
         case .collapseAll:
-            collapsedSections = Set(monitor.processSections.map(\.kind))
+            collapseAllProcessRows()
         case .setLanguage:
             if let value = notification.userInfo?["value"] as? String,
                let nextLanguage = AppLanguage(rawValue: value) {
@@ -1338,7 +1416,9 @@ struct RootWindowView: View {
                 plainMenuRowWidth(language.text("立即刷新(R)", "Refresh now(R)")),
                 submenuTriggerWidth(language.text("更新速度(U)", "Update speed(U)")),
                 plainMenuRowWidth(language.text("全部展开(E)", "Expand all(E)")),
-                plainMenuRowWidth(language.text("全部折叠(C)", "Collapse all(C)"))
+                plainMenuRowWidth(language.text("全部折叠(C)", "Collapse all(C)")),
+                checkableMenuRowWidth(language.text("显示进程详细信息面板", "Show process details panel")),
+                checkableMenuRowWidth(language.text("跟踪所选进程", "Follow selected process"))
             )
         }
     }
@@ -1447,11 +1527,20 @@ struct RootWindowView: View {
                     )
                     Divider()
                     menuItem(language.text("全部展开(E)", "Expand all(E)"), altHint: nil, highlighted: isMenuKeyboardFocused(.main(.view), index: 2)) {
-                        collapsedSections.removeAll()
+                        expandAllProcessRows()
                         activeMenu = nil
                     }
                     menuItem(language.text("全部折叠(C)", "Collapse all(C)"), altHint: nil, highlighted: isMenuKeyboardFocused(.main(.view), index: 3)) {
-                        collapsedSections = Set(monitor.processSections.map(\.kind))
+                        collapseAllProcessRows()
+                        activeMenu = nil
+                    }
+                    Divider()
+                    checkableMenuItem(language.text("显示进程详细信息面板", "Show process details panel"), checked: showProcessDetailsPanel, highlighted: isMenuKeyboardFocused(.main(.view), index: 4)) {
+                        showProcessDetailsPanel.toggle()
+                        activeMenu = nil
+                    }
+                    checkableMenuItem(language.text("跟踪所选进程", "Follow selected process"), checked: followSelectedProcess, highlighted: isMenuKeyboardFocused(.main(.view), index: 5)) {
+                        followSelectedProcess.toggle()
                         activeMenu = nil
                     }
                 }
@@ -1893,11 +1982,85 @@ struct RootWindowView: View {
     }
 
     private func endProcessTree(pid: Int32) {
-        let children = monitor.listChildPIDs(parentPID: pid)
+        let children = monitor.descendantAndHelperPIDs(of: pid)
         for child in children {
             _ = TaskTerminator.terminate(pid: child)
         }
         endTask(pid: pid)
+    }
+
+    private func forceQuit(pid: Int32) {
+        selectedProcessPID = pid
+        switch TaskForceQuit.kill(pid: pid) {
+        case .success:
+            selectedProcessPID = nil
+            monitor.refreshNow()
+        case .failure(let message):
+            taskActionErrorMessage = message
+        }
+    }
+
+    private func copyProcessPath(_ row: ProcessRowData) {
+        guard !row.path.isEmpty else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(row.path, forType: .string)
+    }
+
+    private func copyProcessCommandLine(_ row: ProcessRowData) {
+        switch ProcessInspector.commandLine(pid: row.pid) {
+        case .success(let command):
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            pasteboard.setString(command.isEmpty ? row.path : command, forType: .string)
+        case .failure(.accessDenied):
+            taskActionErrorMessage = language.text("访问被拒绝", "Access denied")
+        case .failure:
+            taskActionErrorMessage = language.text("不可用", "Unavailable")
+        }
+    }
+
+    private func inspectOpenFiles(_ row: ProcessRowData) {
+        openFilesInspectTarget = row
+    }
+
+    private func createProcessSample(_ row: ProcessRowData) {
+        let pid = row.pid
+        Task {
+            let result = await Task.detached(priority: .userInitiated) {
+                ProcessSampler.sample(pid: pid)
+            }.value
+            await MainActor.run {
+                switch result {
+                case .success(let url):
+                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                case .failure(.accessDenied):
+                    taskActionErrorMessage = language.text("访问被拒绝", "Access denied")
+                case .failure:
+                    taskActionErrorMessage = language.text("无法创建进程采样。", "Unable to create process sample.")
+                }
+            }
+        }
+    }
+
+    private func reconcileProcessIdentity() {
+        guard let pid = selectedProcessPID else { return }
+        if let expected = selectedProcessStartSeconds {
+            if let actual = monitor.startSeconds(for: pid), actual != expected {
+                selectedProcessPID = nil
+                selectedProcessStartSeconds = nil
+            }
+        }
+    }
+
+    private func expandAllProcessRows() {
+        collapsedSections.removeAll()
+        collapsedHelperPIDs.removeAll()
+    }
+
+    private func collapseAllProcessRows() {
+        collapsedSections = Set(monitor.processSections.map(\.kind))
+        collapsedHelperPIDs = helperParentPIDs
     }
 
     private func openDetailsTab(_ pid: Int32) {
@@ -1916,7 +2079,7 @@ struct RootWindowView: View {
     }
 
     private func selectedProcessName(pid: Int32) -> String {
-        if let row = monitor.processSections.flatMap(\.rows).first(where: { $0.pid == pid }) {
+        if let row = monitor.processSections.flatMap(\.flattenedRows).first(where: { $0.pid == pid }) {
             return row.name
         }
         if let row = monitor.currentUserAppRows.first(where: { $0.pid == pid }) {
@@ -1932,7 +2095,7 @@ struct RootWindowView: View {
     }
 
     private func selectedProcessRow(pid: Int32) -> ProcessRowData? {
-        if let row = monitor.processSections.flatMap(\.rows).first(where: { $0.pid == pid }) {
+        if let row = monitor.flattenedProcessRow(pid: pid) {
             return row
         }
         if let row = monitor.currentUserAppRows.first(where: { $0.pid == pid }) {
@@ -2047,7 +2210,8 @@ struct RootWindowView: View {
             "IPC: \(DisplayFormat.ipc(row.ipc))",
             language.text("磁盘", "Disk") + ": \(DisplayFormat.throughput(row.diskBytesPerSecond))",
             language.text("网络", "Network") + ": \(row.networkText)",
-            language.text("电源使用情况", "Power usage") + ": \(row.powerImpact)"
+            language.text("电源使用情况", "Power usage") + ": \(row.powerImpact)",
+            language.text("路径", "Path") + ": \(row.path)"
         ]
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
@@ -2086,7 +2250,7 @@ struct RootWindowView: View {
 
         switch selectedTab {
         case .processes:
-            if !monitor.processSections.flatMap(\.rows).contains(where: { $0.pid == pid }) {
+            if monitor.flattenedProcessRow(pid: pid) == nil {
                 selectedProcessPID = nil
             }
         case .users:
@@ -2182,6 +2346,22 @@ struct RootWindowView: View {
                     .buttonStyle(.plain)
                 }
                 Spacer()
+                if showsProcessFilter {
+                    ProcessFilterField(
+                        text: $processFilterText,
+                        placeholder: language.text("按名称、用户或 PID 筛选", "Filter by name, user, or PID"),
+                        focus: $isProcessFilterFocused
+                    )
+                    .onKeyPress(.escape) {
+                        if !processFilterText.isEmpty {
+                            processFilterText = ""
+                        } else {
+                            isProcessFilterFocused = false
+                        }
+                        return .handled
+                    }
+                    .padding(.trailing, 6)
+                }
             }
             .padding(.horizontal, 8)
             .frame(height: 34)
@@ -2293,10 +2473,21 @@ struct RootWindowView: View {
         }
         Divider()
         Button(language.text("全部展开", "Expand all")) {
-            collapsedSections.removeAll()
+            expandAllProcessRows()
         }
         Button(language.text("全部折叠", "Collapse all")) {
-            collapsedSections = Set(monitor.processSections.map(\.kind))
+            collapseAllProcessRows()
+        }
+        Divider()
+        Button {
+            showProcessDetailsPanel.toggle()
+        } label: {
+            nativeCheckmarkLabel(language.text("显示进程详细信息面板", "Show process details panel"), checked: showProcessDetailsPanel)
+        }
+        Button {
+            followSelectedProcess.toggle()
+        } label: {
+            nativeCheckmarkLabel(language.text("跟踪所选进程", "Follow selected process"), checked: followSelectedProcess)
         }
     }
 }
@@ -2366,6 +2557,9 @@ struct WindowChromeView: View {
     @Environment(\.appLanguage) private var language
     @Binding var selectedTab: TaskTab
     @Binding var activeMenu: MenuKind?
+    @Binding var processFilterText: String
+    var showsProcessFilter = false
+    var processFilterFocus: FocusState<Bool>.Binding
 
     var body: some View {
         VStack(spacing: 0) {
@@ -2418,6 +2612,22 @@ struct WindowChromeView: View {
                     .buttonStyle(.plain)
                 }
                 Spacer()
+                if showsProcessFilter {
+                    ProcessFilterField(
+                        text: $processFilterText,
+                        placeholder: language.text("按名称、用户或 PID 筛选", "Filter by name, user, or PID"),
+                        focus: processFilterFocus
+                    )
+                    .onKeyPress(.escape) {
+                        if !processFilterText.isEmpty {
+                            processFilterText = ""
+                        } else {
+                            processFilterFocus.wrappedValue = false
+                        }
+                        return .handled
+                    }
+                    .padding(.trailing, 6)
+                }
             }
             .padding(.horizontal, 8)
             .frame(height: 34)
@@ -3322,15 +3532,18 @@ struct MenuKeyHandlingView: NSViewRepresentable {
     let onAltF: () -> Void
     let onAltO: () -> Void
     let onAltV: () -> Void
+    let onCommandF: () -> Void
     let onNavigationCommand: (KeyboardNavigationCommand) -> Void
     let onControlChanged: (Bool) -> Void
     let onCommandChanged: (Bool) -> Void
+    var claimFirstResponder = true
 
     func makeNSView(context: Context) -> KeyHandlingNSView {
         let view = KeyHandlingNSView()
         view.onAltF = onAltF
         view.onAltO = onAltO
         view.onAltV = onAltV
+        view.onCommandF = onCommandF
         view.onNavigationCommand = onNavigationCommand
         view.onControlChanged = onControlChanged
         view.onCommandChanged = onCommandChanged
@@ -3341,11 +3554,17 @@ struct MenuKeyHandlingView: NSViewRepresentable {
         nsView.onAltF = onAltF
         nsView.onAltO = onAltO
         nsView.onAltV = onAltV
+        nsView.onCommandF = onCommandF
         nsView.onNavigationCommand = onNavigationCommand
         nsView.onControlChanged = onControlChanged
         nsView.onCommandChanged = onCommandChanged
+        guard claimFirstResponder else { return }
         DispatchQueue.main.async {
-            nsView.window?.makeFirstResponder(nsView)
+            guard let window = nsView.window else { return }
+            if window.firstResponder is NSTextView || window.firstResponder is NSTextField {
+                return
+            }
+            window.makeFirstResponder(nsView)
         }
     }
 }
@@ -3354,6 +3573,7 @@ final class KeyHandlingNSView: NSView {
     var onAltF: (() -> Void)?
     var onAltO: (() -> Void)?
     var onAltV: (() -> Void)?
+    var onCommandF: (() -> Void)?
     var onNavigationCommand: ((KeyboardNavigationCommand) -> Void)?
     var onControlChanged: ((Bool) -> Void)?
     var onCommandChanged: ((Bool) -> Void)?
@@ -3361,6 +3581,12 @@ final class KeyHandlingNSView: NSView {
     override var acceptsFirstResponder: Bool { true }
 
     override func keyDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.command),
+           event.charactersIgnoringModifiers?.lowercased() == "f" {
+            onCommandF?()
+            return
+        }
+
         let optionPressed = event.modifierFlags.contains(.option)
         if optionPressed, let chars = event.charactersIgnoringModifiers?.lowercased() {
             switch chars {

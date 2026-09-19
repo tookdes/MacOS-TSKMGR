@@ -23,6 +23,7 @@
 		A0000000000000000000010D /* UsersPageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000000D /* UsersPageView.swift */; };
 		A0000000000000000000010E /* VisualEffects.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000000E /* VisualEffects.swift */; };
 		A0000000000000000000010F /* HardwareMetrics.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000000F /* HardwareMetrics.swift */; };
+		A00000000000000000000111 /* ProcessIntelligence.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000021 /* ProcessIntelligence.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -43,6 +44,7 @@
 		A0000000000000000000000D /* UsersPageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UsersPageView.swift; sourceTree = "<group>"; };
 		A0000000000000000000000E /* VisualEffects.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VisualEffects.swift; sourceTree = "<group>"; };
 		A0000000000000000000000F /* HardwareMetrics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HardwareMetrics.swift; sourceTree = "<group>"; };
+		A00000000000000000000021 /* ProcessIntelligence.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProcessIntelligence.swift; sourceTree = "<group>"; };
 		A00000000000000000000020 /* 任务管理器.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "任务管理器.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -106,6 +108,7 @@
 				A00000000000000000000004 /* MacOSTSKMGRApp.swift */,
 				A00000000000000000000005 /* Models.swift */,
 				A0000000000000000000000F /* HardwareMetrics.swift */,
+				A00000000000000000000021 /* ProcessIntelligence.swift */,
 				A00000000000000000000006 /* PerformancePageView.swift */,
 				A00000000000000000000007 /* ProcessesPageView.swift */,
 				A00000000000000000000008 /* RootWindowView.swift */,
@@ -205,6 +208,7 @@
 				A0000000000000000000010D /* UsersPageView.swift in Sources */,
 				A0000000000000000000010E /* VisualEffects.swift in Sources */,
 				A0000000000000000000010F /* HardwareMetrics.swift in Sources */,
+				A00000000000000000000111 /* ProcessIntelligence.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

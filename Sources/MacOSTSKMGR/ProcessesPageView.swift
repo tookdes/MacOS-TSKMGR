@@ -31,17 +31,28 @@ struct ProcessesPageView: View {
     @Environment(\.appLanguage) private var language
     @ObservedObject var monitor: SystemMonitor
     @Binding var collapsedSections: Set<ProcessSectionKind>
+    @Binding var collapsedHelpers: Set<Int32>
     @Binding var selectedPID: Int32?
     var selectedSectionKind: ProcessSectionKind? = nil
     @Binding var memoryDisplayMode: ProcessResourceDisplayMode
     @Binding var diskDisplayMode: ProcessResourceDisplayMode
     @Binding var networkDisplayMode: ProcessResourceDisplayMode
+    var filterText: String = ""
+    var showsInspector: Bool = true
+    var followSelectedProcess: Bool = false
+    var processRefreshTick: UInt64 = 0
     let onEndTask: (Int32) -> Void
+    let onEndProcessTree: (Int32) -> Void
+    let onForceQuit: (Int32) -> Void
     let onRestartTask: (ProcessRowData) -> Void
     let onRevealInFinder: (String) -> Void
     let onSearchWeb: (String) -> Void
     let onShowProperties: (ProcessRowData) -> Void
     let onCopyProcessDetails: (ProcessRowData) -> Void
+    let onCopyPath: (ProcessRowData) -> Void
+    let onCopyCommandLine: (ProcessRowData) -> Void
+    let onInspectOpenFiles: (ProcessRowData) -> Void
+    let onCreateSample: (ProcessRowData) -> Void
     let onOpenDetailsTab: (Int32) -> Void
     @Binding var sortKey: ProcessSortKey
     @Binding var ascending: Bool
@@ -55,18 +66,16 @@ struct ProcessesPageView: View {
                 processHeaderRow(widths: widths)
                     .frame(width: widths.total, alignment: .leading)
 
-                ScrollViewReader { proxy in
+                ScrollViewReader { scrollProxy in
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 0) {
-                            ForEach(sortedSections) { section in
-                                sectionHeader(section, width: widths.total)
-                                    .id(section.kind.rawValue)
+                            ForEach(visibleSectionRows, id: \.section.id) { item in
+                                sectionHeader(item.section, width: widths.total)
+                                    .id(item.section.kind.rawValue)
 
-                                if !collapsedSections.contains(section.kind) {
-                                    ForEach(Array(section.rows.enumerated()), id: \.element.id) { index, row in
-                                        processDataRow(row, rowIndex: index, widths: widths)
-                                            .id(row.pid)
-                                    }
+                                ForEach(Array(item.rows.enumerated()), id: \.element.id) { index, visible in
+                                    processDataRow(visible, rowIndex: index, widths: widths)
+                                        .id(visible.row.pid)
                                 }
                             }
                         }
@@ -75,12 +84,24 @@ struct ProcessesPageView: View {
                     }
                     .onChange(of: selectedPID) { _, newValue in
                         guard let newValue else { return }
-                        proxy.scrollTo(newValue)
+                        scrollProxy.scrollTo(newValue)
                     }
                     .onChange(of: selectedSectionKind) { _, newValue in
                         guard let newValue else { return }
-                        proxy.scrollTo(newValue.rawValue)
+                        scrollProxy.scrollTo(newValue.rawValue)
                     }
+                    .onChange(of: processRefreshTick) { _, _ in
+                        guard followSelectedProcess, let selectedPID else { return }
+                        scrollProxy.scrollTo(selectedPID)
+                    }
+                    .onChange(of: filterText) { _, _ in
+                        guard followSelectedProcess, let selectedPID else { return }
+                        scrollProxy.scrollTo(selectedPID)
+                    }
+                }
+
+                if showsInspector, let inspectorRow {
+                    ProcessInspectorBar(row: inspectorRow, parentName: parentName(for: inspectorRow))
                 }
             }
             .padding(.top, 8)
@@ -91,8 +112,39 @@ struct ProcessesPageView: View {
 
     private var sortedSections: [ProcessSectionData] {
         monitor.processSections.map { section in
-            ProcessSectionData(kind: section.kind, rows: section.rows.sorted(by: compareRows))
+            ProcessSectionData(
+                kind: section.kind,
+                rows: section.rows.sorted(by: compareRows).map { parent in
+                    parent.children.isEmpty ? parent : parent.replacingChildren(parent.children.sorted(by: compareRows))
+                },
+                totalCount: section.totalCount
+            )
         }
+    }
+
+    private var visibleSectionRows: [(section: ProcessSectionData, rows: [ProcessVisibleRow])] {
+        ProcessTablePresentation.visibleRows(
+            in: sortedSections,
+            collapsedSections: collapsedSections,
+            collapsedHelpers: collapsedHelpers,
+            filter: filterText
+        )
+    }
+
+    private var inspectorRow: ProcessRowData? {
+        guard let selectedPID else { return nil }
+        return monitor.selfProcessRow(pid: selectedPID)
+            ?? monitor.flattenedProcessRow(pid: selectedPID)
+    }
+
+    private func parentName(for row: ProcessRowData) -> String {
+        guard let parentPID = row.parentPID else {
+            return language.text("无", "None")
+        }
+        if let parent = monitor.flattenedProcessRow(pid: parentPID) ?? monitor.selfProcessRow(pid: parentPID) {
+            return "\(parent.name) (\(parentPID))"
+        }
+        return "\(parentPID)"
     }
 
     private func processHeaderRow(widths: ProcessScaledWidths) -> some View {
@@ -154,7 +206,7 @@ struct ProcessesPageView: View {
         Button {
             changeSort(to: sortKey)
         } label: {
-            HStack(spacing: 6) {
+            HStack(spacing: 4) {
                 Text(title)
                     .font(.system(size: 13))
                     .lineLimit(1)
@@ -162,16 +214,11 @@ struct ProcessesPageView: View {
                     Image(systemName: ascending ? "arrow.up" : "arrow.down")
                         .font(.system(size: 9, weight: .bold))
                         .foregroundStyle(.secondary)
-                } else if hoveredSortKey == sortKey {
-                    Image(systemName: "arrow.up.arrow.down")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(.secondary.opacity(0.7))
                 }
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 10)
             .frame(width: width, height: ProcessColumnLayout.headerHeight, alignment: align)
-            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .background(background)
@@ -185,19 +232,16 @@ struct ProcessesPageView: View {
         Button {
             changeSort(to: sortKey)
         } label: {
-            VStack(spacing: 2) {
+            VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
                     Text(value)
-                        .font(.system(size: 15))
+                        .font(.system(size: 13, weight: .semibold))
                     if self.sortKey == sortKey {
                         Image(systemName: ascending ? "arrow.up" : "arrow.down")
                             .font(.system(size: 9, weight: .bold))
                             .foregroundStyle(.secondary)
-                    } else if hoveredSortKey == sortKey {
-                        Image(systemName: "arrow.up.arrow.down")
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundStyle(.secondary.opacity(0.7))
                     }
+                    Spacer(minLength: 0)
                 }
                 Text(label)
                     .font(.system(size: 12))
@@ -214,9 +258,10 @@ struct ProcessesPageView: View {
         .trailingDivider(AppTheme.separator(colorScheme))
     }
 
-    private func processDataRow(_ row: ProcessRowData, rowIndex: Int, widths: ProcessScaledWidths) -> some View {
-        HStack(spacing: 0) {
-            rowNameCell(row, width: widths.width(for: .name))
+    private func processDataRow(_ visible: ProcessVisibleRow, rowIndex: Int, widths: ProcessScaledWidths) -> some View {
+        let row = visible.row
+        return HStack(spacing: 0) {
+            rowNameCell(visible, width: widths.width(for: .name))
             rowMetricCell(DisplayFormat.percentWithPrecision(row.cpuPercent, digits: 1), width: widths.width(for: .cpu))
             rowMetricCell(memoryText(for: row), width: widths.width(for: .memory))
             rowMetricCell(diskText(for: row), width: widths.width(for: .disk))
@@ -242,16 +287,31 @@ struct ProcessesPageView: View {
         return rowIndex.isMultiple(of: 2) ? AppTheme.rowEven(colorScheme) : AppTheme.rowOdd(colorScheme)
     }
 
-    private func rowNameCell(_ row: ProcessRowData, width: CGFloat) -> some View {
+    private func rowNameCell(_ visible: ProcessVisibleRow, width: CGFloat) -> some View {
         HStack(spacing: 8) {
-            Color.clear.frame(width: 12, height: 12)
-            ProcessIconView(icon: row.icon)
-            Text(row.name)
+            if visible.isChild {
+                Color.clear.frame(width: 18, height: 12)
+                Color.clear.frame(width: 12, height: 12)
+            } else if visible.row.isParent {
+                Button {
+                    toggleHelpers(for: visible.row.pid)
+                } label: {
+                    Image(systemName: helpersExpanded(visible.row.pid) ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(AppTheme.secondaryText(colorScheme))
+                        .frame(width: 12, height: 12)
+                }
+                .buttonStyle(.plain)
+            } else {
+                Color.clear.frame(width: 12, height: 12)
+            }
+            ProcessIconView(icon: visible.row.icon)
+            Text(visible.row.name)
                 .font(.system(size: 13))
                 .lineLimit(1)
             Spacer()
         }
-        .padding(.leading, 10)
+        .padding(.leading, visible.isChild ? 22 : 10)
         .frame(width: width, height: ProcessColumnLayout.rowHeight, alignment: .leading)
         .trailingDivider(AppTheme.separator(colorScheme))
     }
@@ -286,6 +346,19 @@ struct ProcessesPageView: View {
         }
     }
 
+    private func toggleHelpers(for pid: Int32) {
+        if collapsedHelpers.contains(pid) {
+            collapsedHelpers.remove(pid)
+        } else {
+            collapsedHelpers.insert(pid)
+        }
+    }
+
+    private func helpersExpanded(_ pid: Int32) -> Bool {
+        let filtering = !filterText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return filtering || !collapsedHelpers.contains(pid)
+    }
+
     private func scaledWidths(for availableWidth: CGFloat) -> ProcessScaledWidths {
         let usableWidth = max(
             720,
@@ -310,6 +383,14 @@ struct ProcessesPageView: View {
                 Button(language.text("结束任务", "End task")) {
                     selectedPID = row.pid
                     onEndTask(row.pid)
+                }
+                Button(language.text("结束进程树", "End process tree")) {
+                    selectedPID = row.pid
+                    onEndProcessTree(row.pid)
+                }
+                Button(language.text("强制退出", "Force quit")) {
+                    selectedPID = row.pid
+                    onForceQuit(row.pid)
                 }
             } else if canRestart(row) {
                 Button(language.text("重新启动", "Restart")) {
@@ -355,6 +436,16 @@ struct ProcessesPageView: View {
             }
             .disabled(row.path.isEmpty)
 
+            Button(language.text("检查打开的文件…", "Inspect open files…")) {
+                selectedPID = row.pid
+                onInspectOpenFiles(row)
+            }
+
+            Button(language.text("创建进程采样", "Create process sample")) {
+                selectedPID = row.pid
+                onCreateSample(row)
+            }
+
             Button(language.text("在线搜索", "Search online")) {
                 onSearchWeb(row.name)
             }
@@ -367,6 +458,13 @@ struct ProcessesPageView: View {
 
             Button(language.text("复制", "Copy")) {
                 onCopyProcessDetails(row)
+            }
+            Button(language.text("复制路径", "Copy path")) {
+                onCopyPath(row)
+            }
+            .disabled(row.path.isEmpty)
+            Button(language.text("复制命令行", "Copy command line")) {
+                onCopyCommandLine(row)
             }
         }
     }

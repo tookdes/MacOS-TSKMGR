@@ -572,6 +572,7 @@ final class SystemMonitor: ObservableObject {
     @Published private(set) var currentUserSection: UserPageSectionData?
     @Published private(set) var detailProcessRows: [DetailProcessRowData] = []
     @Published private(set) var serviceRows: [ServiceRowData] = []
+    @Published private(set) var processRefreshTick: UInt64 = 0
     @Published var refreshSpeed: RefreshSpeedOption = .normal
     @Published private(set) var isTemporarilyPaused = false
 
@@ -643,6 +644,10 @@ final class SystemMonitor: ObservableObject {
     private var lastStartupRefreshDate: Date = .distantPast
     private var isStopping = false
     private var isDiskRefreshEnabled = false
+    private var latestSelfRowsByPID: [Int32: ProcessRowData] = [:]
+    private var latestStartSecondsByPID: [Int32: UInt64] = [:]
+    private var latestParentByPID: [Int32: Int32] = [:]
+    private var groupedHelperPIDsByApp: [Int32: [Int32]] = [:]
 
     private struct ProcessRefreshResult {
         let rowsByPID: [Int32: ProcessRowData]
@@ -858,6 +863,7 @@ final class SystemMonitor: ObservableObject {
         cpu.threadCount = processRefresh.threadCount
         cpu.openFilesCount = processRefresh.openFilesCount
         cpu.uptimeText = DisplayFormat.uptime(ProcessInfo.processInfo.systemUptime)
+        processRefreshTick &+= 1
         requestSupplementalRefreshes(ifNeededAt: now)
     }
 
@@ -1407,8 +1413,11 @@ final class SystemMonitor: ObservableObject {
 
             let currentDisk: (read: UInt64, write: UInt64) = (info.diskReadBytes, info.diskWriteBytes)
             let previousDisk = previousProcessRUsage[pid] ?? currentDisk
-            let diskDelta = (currentDisk.read >= previousDisk.read ? currentDisk.read - previousDisk.read : 0) + (currentDisk.write >= previousDisk.write ? currentDisk.write - previousDisk.write : 0)
-            let diskPerSecond = UInt64(Double(diskDelta) / interval)
+            let readDelta = currentDisk.read >= previousDisk.read ? currentDisk.read - previousDisk.read : 0
+            let writeDelta = currentDisk.write >= previousDisk.write ? currentDisk.write - previousDisk.write : 0
+            let diskPerSecond = UInt64(Double(readDelta + writeDelta) / interval)
+            let diskReadPerSecond = UInt64(Double(readDelta) / interval)
+            let diskWritePerSecond = UInt64(Double(writeDelta) / interval)
             newRUsageCache[pid] = currentDisk
 
             let energyNanojoules = info.energyNanojoules
@@ -1445,7 +1454,7 @@ final class SystemMonitor: ObservableObject {
                 path: info.path,
                 isApp: info.isApplication,
                 isParent: false,
-                parentPID: nil,
+                parentPID: info.parentPID > 1 ? info.parentPID : nil,
                 childCount: 0,
                 cpuPercent: cpuPercent,
                 memoryBytes: info.residentSize,
@@ -1460,7 +1469,17 @@ final class SystemMonitor: ObservableObject {
                 openFiles: info.openFiles,
                 neuralFootprintBytes: info.neuralFootprintBytes,
                 ipc: info.cycles > 0 ? Double(info.instructions) / Double(info.cycles) : 0,
-                pCoreCPUFraction: info.totalCPUTime > 0 ? Double(info.userPTime) / Double(info.totalCPUTime) : 0
+                pCoreCPUFraction: info.totalCPUTime > 0 ? Double(info.userPTime) / Double(info.totalCPUTime) : 0,
+                startSeconds: info.startSeconds,
+                userName: userName(for: info.uid),
+                status: processStatusText(info.bsdStatus),
+                nice: info.nice,
+                pageFaults: info.pageFaults,
+                physFootprintBytes: info.physFootprintBytes,
+                cpuTimeNanoseconds: info.totalCPUTime,
+                diskReadBytesPerSecond: diskReadPerSecond,
+                diskWriteBytesPerSecond: diskWritePerSecond,
+                platform: processPlatform(flags: info.flags, processCPUType: info.processCPUType)
             )
             rowsByPID[pid] = row
         }
@@ -1473,73 +1492,96 @@ final class SystemMonitor: ObservableObject {
         processPowerTrendWatts = nextPowerTrendWatts
         previousProcessNetworkTotals = newNetworkCache
 
-        let visibleAppPIDs = Set(frontApps.map(\.processIdentifier))
-
-        let appRows: [ProcessRowData] = frontApps.map { app in
-            if let row = rowsByPID[app.processIdentifier] {
-                return ProcessRowData(
-                    pid: row.pid,
-                    name: app.localizedName ?? row.name,
-                    icon: app.icon ?? row.icon,
-                    path: row.path,
+        var namedRows = rowsByPID
+        var appBundlePaths: [Int32: String] = [:]
+        for app in frontApps {
+            appBundlePaths[app.processIdentifier] = app.bundleURL?.path ?? ""
+            guard let row = namedRows[app.processIdentifier] else {
+                namedRows[app.processIdentifier] = ProcessRowData(
+                    pid: app.processIdentifier,
+                    name: app.localizedName ?? app.bundleIdentifier ?? "未知应用",
+                    icon: app.icon,
+                    path: app.bundleURL?.path ?? "",
                     isApp: true,
                     isParent: false,
                     parentPID: nil,
                     childCount: 0,
-                    cpuPercent: row.cpuPercent,
-                    memoryBytes: row.memoryBytes,
-                    diskBytesPerSecond: row.diskBytesPerSecond,
-                    networkBytesPerSecond: row.networkBytesPerSecond,
-                    networkText: row.networkText,
-                    powerUsageWatts: row.powerUsageWatts,
-                    powerTrendWatts: row.powerTrendWatts,
-                    powerImpact: row.powerImpact,
-                    trend: row.trend,
-                    threadCount: row.threadCount,
-                    openFiles: row.openFiles,
-                neuralFootprintBytes: row.neuralFootprintBytes,
-                ipc: row.ipc,
-                pCoreCPUFraction: row.pCoreCPUFraction
+                    cpuPercent: 0,
+                    memoryBytes: 0,
+                    diskBytesPerSecond: 0,
+                    networkBytesPerSecond: 0,
+                    networkText: "0 Mbps",
+                    powerUsageWatts: 0,
+                    powerTrendWatts: 0,
+                    powerImpact: DisplayFormat.impactLabel(powerUsageWatts: 0, wakeupsPerSecond: 0, language: language),
+                    trend: DisplayFormat.impactLabel(powerUsageWatts: 0, wakeupsPerSecond: 0, language: language),
+                    threadCount: 0,
+                    openFiles: 0,
+                    neuralFootprintBytes: 0,
+                    ipc: 0,
+                    pCoreCPUFraction: 0,
+                    userName: NSUserName(),
+                    status: "Running",
+                    platform: processPlatform(flags: 0, processCPUType: nil)
                 )
+                continue
             }
-
-            return ProcessRowData(
-                pid: app.processIdentifier,
-                name: app.localizedName ?? app.bundleIdentifier ?? "未知应用",
-                icon: app.icon,
-                path: app.bundleURL?.path ?? "",
+            namedRows[app.processIdentifier] = ProcessRowData(
+                pid: row.pid,
+                name: app.localizedName ?? row.name,
+                icon: app.icon ?? row.icon,
+                path: row.path.isEmpty ? (app.bundleURL?.path ?? "") : row.path,
                 isApp: true,
                 isParent: false,
-                parentPID: nil,
+                parentPID: row.parentPID,
                 childCount: 0,
-                cpuPercent: 0,
-                memoryBytes: 0,
-                diskBytesPerSecond: 0,
-                networkBytesPerSecond: 0,
-                networkText: "0 Mbps",
-                powerUsageWatts: 0,
-                powerTrendWatts: 0,
-                powerImpact: DisplayFormat.impactLabel(powerUsageWatts: 0, wakeupsPerSecond: 0, language: language),
-                trend: DisplayFormat.impactLabel(powerUsageWatts: 0, wakeupsPerSecond: 0, language: language),
-                threadCount: 0,
-                openFiles: 0,
-            neuralFootprintBytes: 0,
-            ipc: 0,
-            pCoreCPUFraction: 0
+                cpuPercent: row.cpuPercent,
+                memoryBytes: row.memoryBytes,
+                diskBytesPerSecond: row.diskBytesPerSecond,
+                networkBytesPerSecond: row.networkBytesPerSecond,
+                networkText: row.networkText,
+                powerUsageWatts: row.powerUsageWatts,
+                powerTrendWatts: row.powerTrendWatts,
+                powerImpact: row.powerImpact,
+                trend: row.trend,
+                threadCount: row.threadCount,
+                openFiles: row.openFiles,
+                neuralFootprintBytes: row.neuralFootprintBytes,
+                ipc: row.ipc,
+                pCoreCPUFraction: row.pCoreCPUFraction,
+                startSeconds: row.startSeconds,
+                userName: row.userName,
+                status: row.status,
+                nice: row.nice,
+                pageFaults: row.pageFaults,
+                physFootprintBytes: row.physFootprintBytes,
+                cpuTimeNanoseconds: row.cpuTimeNanoseconds,
+                diskReadBytesPerSecond: row.diskReadBytesPerSecond,
+                diskWriteBytesPerSecond: row.diskWriteBytesPerSecond,
+                platform: row.platform
             )
         }
 
-        let background = rowsByPID.values
-            .filter { !visibleAppPIDs.contains($0.pid) }
-            .sorted(by: processRowSort)
+        latestSelfRowsByPID = namedRows
+        latestStartSecondsByPID = Dictionary(uniqueKeysWithValues: namedRows.map { ($0.key, $0.value.startSeconds) })
+        latestParentByPID = Dictionary(uniqueKeysWithValues: namedRows.compactMap { pid, row in
+            guard let parent = row.parentPID else { return nil }
+            return (pid, parent)
+        })
 
-        processSections = [
-            ProcessSectionData(kind: .apps, rows: appRows),
-            ProcessSectionData(kind: .background, rows: Array(background.prefix(160)), totalCount: background.count)
-        ]
+        processSections = ProcessTreeBuilder.groupedSections(
+            rowsByPID: namedRows,
+            appPIDs: frontApps.map(\.processIdentifier),
+            appBundlePaths: appBundlePaths,
+            language: language
+        )
+        groupedHelperPIDsByApp = Dictionary(uniqueKeysWithValues: processSections.first(where: { $0.kind == .apps })?.rows.compactMap { row in
+            guard row.isParent else { return nil }
+            return (row.pid, row.children.map(\.pid))
+        } ?? [])
 
         return ProcessRefreshResult(
-            rowsByPID: rowsByPID,
+            rowsByPID: namedRows,
             snapshotsByPID: snapshotsByPID,
             processCount: snapshotsByPID.count,
             threadCount: totalThreadCount,
@@ -1625,7 +1667,9 @@ final class SystemMonitor: ObservableObject {
                 memoryBytes: info.residentSize,
                 platform: processPlatform(flags: info.flags, processCPUType: info.processCPUType),
                 neuralFootprintBytes: info.neuralFootprintBytes,
-                ipc: info.cycles > 0 ? Double(info.instructions) / Double(info.cycles) : 0
+                ipc: info.cycles > 0 ? Double(info.instructions) / Double(info.cycles) : 0,
+                startSeconds: info.startSeconds,
+                path: info.path
             )
         }
         .sorted { $0.memoryBytes > $1.memoryBytes }
@@ -2325,6 +2369,11 @@ extension SystemMonitor {
         let uid: uid_t
         let bsdStatus: UInt32
         let flags: UInt32
+        let parentPID: Int32
+        let startSeconds: UInt64
+        let nice: Int32
+        let pageFaults: UInt64
+        let physFootprintBytes: UInt64
     }
 
     struct InterfaceSnapshot {
@@ -3049,13 +3098,28 @@ extension SystemMonitor {
     }
 
     func listChildPIDs(parentPID: Int32) -> [Int32] {
-        let size = proc_listchildpids(parentPID, nil, 0)
-        guard size > 0 else { return [] }
-        let count = size / Int32(MemoryLayout<pid_t>.size)
-        var buffer = Array(repeating: pid_t(0), count: Int(count))
-        let bytes = proc_listchildpids(parentPID, &buffer, Int32(buffer.count * MemoryLayout<pid_t>.size))
-        guard bytes > 0 else { return [] }
-        return buffer.filter { $0 > 0 }
+        descendantAndHelperPIDs(of: parentPID)
+    }
+
+    func startSeconds(for pid: Int32) -> UInt64? {
+        latestStartSecondsByPID[pid]
+    }
+
+    func selfProcessRow(pid: Int32) -> ProcessRowData? {
+        latestSelfRowsByPID[pid]
+    }
+
+    func flattenedProcessRow(pid: Int32) -> ProcessRowData? {
+        processSections.flatMap(\.flattenedRows).first { $0.pid == pid } ?? latestSelfRowsByPID[pid]
+    }
+
+    func descendantAndHelperPIDs(of pid: Int32) -> [Int32] {
+        var ids = Set(ProcessTreeBuilder.descendantPIDs(of: pid, parentByPID: latestParentByPID))
+        if let helpers = groupedHelperPIDsByApp[pid] {
+            ids.formUnion(helpers)
+        }
+        ids.remove(pid)
+        return Array(ids)
     }
 
     func processRowSort(_ lhs: ProcessRowData, _ rhs: ProcessRowData) -> Bool {
@@ -3129,7 +3193,12 @@ extension SystemMonitor {
             icon: iconForProcess(path: path),
             uid: bsdInfo.pbi_uid,
             bsdStatus: bsdInfo.pbi_status,
-            flags: bsdInfo.pbi_flags
+            flags: bsdInfo.pbi_flags,
+            parentPID: Int32(bsdInfo.pbi_ppid),
+            startSeconds: bsdInfo.pbi_start_tvsec,
+            nice: bsdInfo.pbi_nice,
+            pageFaults: UInt64(max(0, taskInfo.pti_faults)),
+            physFootprintBytes: usageResult == 0 ? usage.ri_phys_footprint : 0
         )
     }
 

@@ -491,6 +491,18 @@ enum ProcessPriorityPreset: CaseIterable {
         case .realtime: language.text("高", "High")
         }
     }
+
+    static func title(forNice nice: Int32, language: AppLanguage) -> String {
+        let preset: ProcessPriorityPreset
+        switch nice {
+        case 15...: preset = .veryLow
+        case 5..<15: preset = .low
+        case -2..<5: preset = .normal
+        case -7 ..< -2: preset = .high
+        default: preset = nice < -7 ? .realtime : .normal
+        }
+        return preset.title(in: language)
+    }
 }
 
 enum PerfSelection: Hashable, Identifiable {
@@ -604,8 +616,180 @@ struct ProcessRowData: Identifiable {
     let neuralFootprintBytes: UInt64
     let ipc: Double
     let pCoreCPUFraction: Double
+    let startSeconds: UInt64
+    let userName: String
+    let status: String
+    let nice: Int32
+    let pageFaults: UInt64
+    let physFootprintBytes: UInt64
+    let cpuTimeNanoseconds: UInt64
+    let diskReadBytesPerSecond: UInt64
+    let diskWriteBytesPerSecond: UInt64
+    let platform: String
+    let children: [ProcessRowData]
 
     var id: Int32 { pid }
+    var identity: ProcessIdentity { ProcessIdentity(pid: pid, startSeconds: startSeconds) }
+
+    init(
+        pid: Int32,
+        name: String,
+        icon: NSImage?,
+        path: String,
+        isApp: Bool,
+        isParent: Bool,
+        parentPID: Int32?,
+        childCount: Int,
+        cpuPercent: Double,
+        memoryBytes: UInt64,
+        diskBytesPerSecond: UInt64,
+        networkBytesPerSecond: UInt64,
+        networkText: String,
+        powerUsageWatts: Double,
+        powerTrendWatts: Double,
+        powerImpact: String,
+        trend: String,
+        threadCount: Int,
+        openFiles: Int,
+        neuralFootprintBytes: UInt64,
+        ipc: Double,
+        pCoreCPUFraction: Double,
+        startSeconds: UInt64 = 0,
+        userName: String = "",
+        status: String = "",
+        nice: Int32 = 0,
+        pageFaults: UInt64 = 0,
+        physFootprintBytes: UInt64 = 0,
+        cpuTimeNanoseconds: UInt64 = 0,
+        diskReadBytesPerSecond: UInt64 = 0,
+        diskWriteBytesPerSecond: UInt64 = 0,
+        platform: String = "",
+        children: [ProcessRowData] = []
+    ) {
+        self.pid = pid
+        self.name = name
+        self.icon = icon
+        self.path = path
+        self.isApp = isApp
+        self.isParent = isParent
+        self.parentPID = parentPID
+        self.childCount = childCount
+        self.cpuPercent = cpuPercent
+        self.memoryBytes = memoryBytes
+        self.diskBytesPerSecond = diskBytesPerSecond
+        self.networkBytesPerSecond = networkBytesPerSecond
+        self.networkText = networkText
+        self.powerUsageWatts = powerUsageWatts
+        self.powerTrendWatts = powerTrendWatts
+        self.powerImpact = powerImpact
+        self.trend = trend
+        self.threadCount = threadCount
+        self.openFiles = openFiles
+        self.neuralFootprintBytes = neuralFootprintBytes
+        self.ipc = ipc
+        self.pCoreCPUFraction = pCoreCPUFraction
+        self.startSeconds = startSeconds
+        self.userName = userName
+        self.status = status
+        self.nice = nice
+        self.pageFaults = pageFaults
+        self.physFootprintBytes = physFootprintBytes
+        self.cpuTimeNanoseconds = cpuTimeNanoseconds
+        self.diskReadBytesPerSecond = diskReadBytesPerSecond
+        self.diskWriteBytesPerSecond = diskWriteBytesPerSecond
+        self.platform = platform
+        self.children = children
+    }
+
+    func groupingParent(children: [ProcessRowData], language: AppLanguage) -> ProcessRowData {
+        guard !children.isEmpty else { return self }
+        let members = [self] + children
+        let cpu = members.reduce(0) { $0 + $1.cpuPercent }
+        let memory = members.reduce(UInt64(0)) { $0 + $1.memoryBytes }
+        let disk = members.reduce(UInt64(0)) { $0 + $1.diskBytesPerSecond }
+        let network = members.reduce(UInt64(0)) { $0 + $1.networkBytesPerSecond }
+        let power = members.reduce(0) { $0 + $1.powerUsageWatts }
+        let trend = members.reduce(0) { $0 + $1.powerTrendWatts }
+        let read = members.reduce(UInt64(0)) { $0 + $1.diskReadBytesPerSecond }
+        let write = members.reduce(UInt64(0)) { $0 + $1.diskWriteBytesPerSecond }
+        let neural = members.reduce(UInt64(0)) { $0 + $1.neuralFootprintBytes }
+        let faults = members.reduce(UInt64(0)) { $0 + $1.pageFaults }
+        let footprint = members.reduce(UInt64(0)) { $0 + $1.physFootprintBytes }
+        let cpuTime = members.reduce(UInt64(0)) { $0 + $1.cpuTimeNanoseconds }
+        return ProcessRowData(
+            pid: pid,
+            name: name,
+            icon: icon,
+            path: path,
+            isApp: isApp,
+            isParent: true,
+            parentPID: parentPID,
+            childCount: children.count,
+            cpuPercent: cpu,
+            memoryBytes: memory,
+            diskBytesPerSecond: disk,
+            networkBytesPerSecond: network,
+            networkText: network == 0 ? "0 Mbps" : DisplayFormat.networkRate(network),
+            powerUsageWatts: power,
+            powerTrendWatts: trend,
+            powerImpact: DisplayFormat.impactLabel(powerUsageWatts: power, wakeupsPerSecond: 0, language: language),
+            trend: DisplayFormat.impactLabel(powerUsageWatts: trend, wakeupsPerSecond: 0, language: language),
+            threadCount: threadCount,
+            openFiles: openFiles,
+            neuralFootprintBytes: neural,
+            ipc: ipc,
+            pCoreCPUFraction: pCoreCPUFraction,
+            startSeconds: startSeconds,
+            userName: userName,
+            status: status,
+            nice: nice,
+            pageFaults: faults,
+            physFootprintBytes: footprint,
+            cpuTimeNanoseconds: cpuTime,
+            diskReadBytesPerSecond: read,
+            diskWriteBytesPerSecond: write,
+            platform: platform,
+            children: children
+        )
+    }
+
+    func replacingChildren(_ children: [ProcessRowData]) -> ProcessRowData {
+        ProcessRowData(
+            pid: pid,
+            name: name,
+            icon: icon,
+            path: path,
+            isApp: isApp,
+            isParent: isParent,
+            parentPID: parentPID,
+            childCount: childCount,
+            cpuPercent: cpuPercent,
+            memoryBytes: memoryBytes,
+            diskBytesPerSecond: diskBytesPerSecond,
+            networkBytesPerSecond: networkBytesPerSecond,
+            networkText: networkText,
+            powerUsageWatts: powerUsageWatts,
+            powerTrendWatts: powerTrendWatts,
+            powerImpact: powerImpact,
+            trend: trend,
+            threadCount: threadCount,
+            openFiles: openFiles,
+            neuralFootprintBytes: neuralFootprintBytes,
+            ipc: ipc,
+            pCoreCPUFraction: pCoreCPUFraction,
+            startSeconds: startSeconds,
+            userName: userName,
+            status: status,
+            nice: nice,
+            pageFaults: pageFaults,
+            physFootprintBytes: physFootprintBytes,
+            cpuTimeNanoseconds: cpuTimeNanoseconds,
+            diskReadBytesPerSecond: diskReadBytesPerSecond,
+            diskWriteBytesPerSecond: diskWriteBytesPerSecond,
+            platform: platform,
+            children: children
+        )
+    }
 
     func isOrdered(before other: ProcessRowData, sortKey: ProcessSortKey, ascending: Bool) -> Bool {
         switch sortKey {
@@ -669,6 +853,9 @@ struct ProcessSectionData: Identifiable {
     let totalCount: Int
 
     var id: String { kind.id }
+    var flattenedRows: [ProcessRowData] {
+        rows.flatMap { [$0] + $0.children }
+    }
 
     init(kind: ProcessSectionKind, rows: [ProcessRowData], totalCount: Int? = nil) {
         self.kind = kind
@@ -732,6 +919,8 @@ struct DetailProcessRowData: Identifiable {
     let platform: String
     let neuralFootprintBytes: UInt64
     let ipc: Double
+    let startSeconds: UInt64
+    let path: String
 }
 
 enum AppleSiliconCoreTierMode {
@@ -1072,6 +1261,14 @@ enum DisplayFormat {
         }
         let gigabits = megabits / 1000
         return String(format: "%.1f Gbps", gigabits)
+    }
+
+    static func cpuTime(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds))
+        let hours = total / 3600
+        let minutes = (total % 3600) / 60
+        let secs = total % 60
+        return String(format: "%d:%02d:%02d", hours, minutes, secs)
     }
 
     static func uptime(_ seconds: TimeInterval) -> String {

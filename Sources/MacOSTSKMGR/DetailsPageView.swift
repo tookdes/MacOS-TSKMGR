@@ -38,14 +38,20 @@ struct DetailsPageView: View {
     @Binding var memoryDisplayMode: ProcessResourceDisplayMode
     let onEndTask: (Int32) -> Void
     let onEndProcessTree: (Int32) -> Void
+    let onForceQuit: (Int32) -> Void
     let onRestartTask: (ProcessRowData) -> Void
     let onRevealInFinder: (String) -> Void
     let onSearchWeb: (String) -> Void
     let onShowProperties: (ProcessRowData) -> Void
     let onCopyProcessDetails: (ProcessRowData) -> Void
+    let onCopyPath: (ProcessRowData) -> Void
+    let onCopyCommandLine: (ProcessRowData) -> Void
+    let onInspectOpenFiles: (ProcessRowData) -> Void
+    let onCreateSample: (ProcessRowData) -> Void
     let onOpenDetailsTab: (Int32) -> Void
     let onOpenServicesTab: () -> Void
     let onSetPriority: (Int32, ProcessPriorityPreset) -> Void
+    var filterText: String = ""
     @State private var sortKey: DetailsSortKey = .memory
     @State private var ascending = false
 
@@ -105,7 +111,10 @@ struct DetailsPageView: View {
     }
 
     private var sortedRows: [DetailProcessRowData] {
-        monitor.detailProcessRows.sorted { lhs, rhs in
+        let filtered = monitor.detailProcessRows.filter { row in
+            ProcessTablePresentation.matches(name: row.name, userName: row.userName, pid: row.pid, query: filterText)
+        }
+        return filtered.sorted { lhs, rhs in
             let ordered: Bool?
             switch sortKey {
             case .name:
@@ -221,6 +230,10 @@ struct DetailsPageView: View {
                     selectedPID = row.pid
                     onEndProcessTree(row.pid)
                 }
+                Button(language.text("强制退出", "Force quit")) {
+                    selectedPID = row.pid
+                    onForceQuit(row.pid)
+                }
             } else if canRestart(processRow) {
                 Button(language.text("重新启动", "Restart")) {
                     selectedPID = row.pid
@@ -241,6 +254,16 @@ struct DetailsPageView: View {
             }
             .disabled(processRow.path.isEmpty)
 
+            Button(language.text("检查打开的文件…", "Inspect open files…")) {
+                selectedPID = row.pid
+                onInspectOpenFiles(processRow)
+            }
+
+            Button(language.text("创建进程采样", "Create process sample")) {
+                selectedPID = row.pid
+                onCreateSample(processRow)
+            }
+
             Button(language.text("在线搜索", "Search online")) {
                 onSearchWeb(row.name)
             }
@@ -258,11 +281,21 @@ struct DetailsPageView: View {
             Button(language.text("复制", "Copy")) {
                 onCopyProcessDetails(processRow)
             }
+            Button(language.text("复制路径", "Copy path")) {
+                onCopyPath(processRow)
+            }
+            .disabled(processRow.path.isEmpty)
+            Button(language.text("复制命令行", "Copy command line")) {
+                onCopyCommandLine(processRow)
+            }
         }
     }
 
     private func toProcessRow(_ row: DetailProcessRowData) -> ProcessRowData {
-        let path = monitor.pidPath(pid: row.pid)
+        if let existing = monitor.selfProcessRow(pid: row.pid) {
+            return existing
+        }
+        let path = row.path.isEmpty ? monitor.pidPath(pid: row.pid) : row.path
         return ProcessRowData(
             pid: row.pid,
             name: row.name,
