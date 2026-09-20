@@ -251,6 +251,8 @@ enum AppLanguage: String, CaseIterable, Identifiable {
             case "Invalid end-task request.": return "结束任务请求无效。"
             case "This task no longer exists.": return "该任务已不存在。"
             case "Incorrect password.": return "密码不正确。"
+            case "Administrator authorization was canceled.": return "已取消管理员授权。"
+            case "Unable to run this task with administrator privileges.": return "无法使用管理员权限运行此任务。"
             case "Task execution failed.": return "任务执行失败。"
             case "Unable to open application.": return "无法打开应用程序。"
             default:

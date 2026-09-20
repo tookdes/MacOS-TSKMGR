@@ -31,18 +31,7 @@ struct AppHistoryPageView: View {
         }
     }
     let onShowProperties: (AppHistoryRowData) -> Void = { row in
-        guard !row.path.isEmpty else { return }
-        let script = """
-        tell application "Finder"
-            activate
-            set targetItem to POSIX file "\(row.path)" as alias
-            open information window of targetItem
-        end tell
-        """
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", script]
-        try? process.run()
+        SafePrivilegedActions.openFinderGetInfo(at: row.path)
     }
     @State private var sortKey: AppHistorySortKey = .cpuTime
     @State private var ascending = false

@@ -195,7 +195,14 @@ struct StartupPageView: View {
         if row.id.hasPrefix("/System/Library/") {
             return false
         }
-        return startupLabel(forPlistAt: row.id) != nil
+        guard let label = startupLabel(forPlistAt: row.id), SafePrivilegedActions.isTrustedLaunchdLabel(label) else {
+            return false
+        }
+        if SafePrivilegedActions.isTrustedSystemLaunchDaemonPlist(row.id) {
+            return true
+        }
+        let userAgents = ("~/Library/LaunchAgents" as NSString).expandingTildeInPath
+        return row.id.hasPrefix("/Library/LaunchAgents/") || row.id.hasPrefix(userAgents + "/")
     }
 
     private func canRevealStartupItem(_ row: StartupItemRowData) -> Bool {
@@ -229,7 +236,7 @@ struct StartupPageView: View {
     }
 
     private func startupGroup(for path: String) -> String {
-        if path.contains("LaunchDaemons") {
+        if SafePrivilegedActions.isTrustedSystemLaunchDaemonPlist(path) {
             return "system"
         }
         return "gui/\(getuid())"
@@ -247,16 +254,7 @@ struct StartupPageView: View {
     }
 
     private func toggleSystemStartupItem(path: String, label: String, enable: Bool) {
-        let command = enable ? "launchctl enable system/\(label)" : "launchctl disable system/\(label)"
-        let plistFlag = enable ? "false" : "true"
-        let script = """
-        do shell script "\(command); /usr/bin/plutil -replace Disabled -bool \(plistFlag) '\(path)'" with administrator privileges
-        """
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", script]
-        try? process.run()
-        process.waitUntilExit()
+        _ = SafePrivilegedActions.toggleSystemLaunchDaemon(path: path, label: label, enable: enable)
     }
 
     private func setDisabledFlagInPlist(path: String, disabled: Bool) {
@@ -284,18 +282,7 @@ struct StartupPageView: View {
     private func showStartupItemProperties(_ row: StartupItemRowData) {
         guard canShowStartupItemProperties(row) else { return }
         let targetPath = row.id.hasPrefix("/") ? row.id : row.name
-        guard targetPath.hasPrefix("/") else { return }
-        let script = """
-        tell application "Finder"
-            activate
-            set targetItem to POSIX file "\(targetPath)" as alias
-            open information window of targetItem
-        end tell
-        """
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", script]
-        try? process.run()
+        SafePrivilegedActions.openFinderGetInfo(at: targetPath)
     }
 
     private func scaledWidths(for availableWidth: CGFloat) -> StartupScaledWidths {

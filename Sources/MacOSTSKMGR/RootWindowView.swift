@@ -2186,18 +2186,7 @@ struct RootWindowView: View {
     }
 
     private func showProcessProperties(_ row: ProcessRowData) {
-        guard !row.path.isEmpty else { return }
-        let script = """
-        tell application "Finder"
-            activate
-            set targetItem to POSIX file "\(row.path)" as alias
-            open information window of targetItem
-        end tell
-        """
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", script]
-        try? process.run()
+        SafePrivilegedActions.openFinderGetInfo(at: row.path)
     }
 
     private func copyProcessDetails(_ row: ProcessRowData) {
@@ -2964,7 +2953,6 @@ struct NewTaskPanelView: View {
     let onClose: () -> Void
     @State private var command = ""
     @State private var useAdmin = false
-    @State private var password = ""
     @State private var errorMessage = ""
     @State private var isRunning = false
 
@@ -2991,15 +2979,6 @@ struct NewTaskPanelView: View {
             Toggle(language.text("使用管理权限创建此任务。", "Create this task with admin privileges."), isOn: $useAdmin)
                 .toggleStyle(.checkbox)
 
-            if useAdmin {
-                HStack(spacing: 8) {
-                    Text(language.text("密码(P):", "Password(P):"))
-                        .font(.system(size: 14))
-                    SecureField("", text: $password)
-                        .textFieldStyle(.roundedBorder)
-                }
-            }
-
             if !errorMessage.isEmpty {
                 Text(language.localizeRuntimeMessage(errorMessage))
                     .font(.system(size: 12))
@@ -3014,7 +2993,7 @@ struct NewTaskPanelView: View {
                     runTask()
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (useAdmin && password.isEmpty) || isRunning)
+                .disabled(command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isRunning)
             }
         }
         .padding(18)
@@ -3036,14 +3015,12 @@ struct NewTaskPanelView: View {
     private func runTask() {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        if useAdmin && password.isEmpty { return }
         errorMessage = ""
         isRunning = true
         let admin = useAdmin
-        let pwd = password
 
         DispatchQueue.global(qos: .userInitiated).async {
-            let result = TaskRunner.executeCommand(trimmed, asAdmin: admin, password: pwd)
+            let result = TaskRunner.executeCommand(trimmed, asAdmin: admin)
             DispatchQueue.main.async {
                 isRunning = false
                 switch result {
@@ -3063,7 +3040,7 @@ struct NewTaskPanelView: View {
 @MainActor
 final class NewTaskPanelManager: ObservableObject {
     private var panel: NSPanel?
-    private let panelSize = NSSize(width: 480, height: 330)
+    private let panelSize = NSSize(width: 480, height: 260)
 
     func show(language: AppLanguage) {
         if panel == nil {
@@ -3440,23 +3417,22 @@ enum TaskTerminator {
 }
 
 enum TaskRunner {
-    static func executeCommand(_ input: String, asAdmin: Bool, password: String) -> TaskRunResult {
+    static func executeCommand(_ input: String, asAdmin: Bool) -> TaskRunResult {
         if let appURL = appBundleURL(from: input) {
             return openApplication(at: appURL)
+        }
+
+        if asAdmin {
+            return SafePrivilegedActions.runCommandWithAdministratorPrivileges(input)
         }
 
         let process = Process()
         let outputPipe = Pipe()
         let errorPipe = Pipe()
-        let inputPipe = Pipe()
 
         process.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        if asAdmin {
-            process.arguments = ["-lc", "sudo -S -- \(input)"]
-            process.standardInput = inputPipe
-        } else {
-            process.arguments = ["-lc", input]
-        }
+        process.arguments = ["-lc", input]
+        process.standardInput = FileHandle.nullDevice
         process.standardOutput = outputPipe
         process.standardError = errorPipe
 
@@ -3466,13 +3442,6 @@ enum TaskRunner {
             return .failure("Unable to start task: \(error.localizedDescription)")
         }
 
-        if asAdmin {
-            if let data = "\(password)\n".data(using: .utf8) {
-                inputPipe.fileHandleForWriting.write(data)
-            }
-            try? inputPipe.fileHandleForWriting.close()
-        }
-
         process.waitUntilExit()
 
         let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
@@ -3480,10 +3449,6 @@ enum TaskRunner {
 
         if process.terminationStatus == 0 {
             return .success
-        }
-
-        if asAdmin && errorText.localizedCaseInsensitiveContains("incorrect password") {
-            return .failure("Incorrect password.")
         }
 
         if errorText.isEmpty {
