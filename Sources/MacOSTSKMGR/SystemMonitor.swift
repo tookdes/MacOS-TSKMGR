@@ -3242,7 +3242,7 @@ extension SystemMonitor {
     }
 
     func extractFirstMatch(in text: String, pattern: String) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        guard let regex = RegexCache.shared.expression(for: pattern) else { return nil }
         let range = NSRange(text.startIndex..., in: text)
         guard let match = regex.firstMatch(in: text, range: range),
               let captureRange = Range(match.range(at: 1), in: text)
@@ -4668,6 +4668,30 @@ private extension Array {
     subscript(safe index: Int) -> Element? {
         guard indices.contains(index) else { return nil }
         return self[index]
+    }
+}
+
+private final class RegexCache: @unchecked Sendable {
+    static let shared = RegexCache()
+
+    private let lock = NSLock()
+    private var storage: [String: NSRegularExpression] = [:]
+
+    private init() {}
+
+    func expression(for pattern: String) -> NSRegularExpression? {
+        lock.lock()
+        if let cached = storage[pattern] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        guard let compiled = try? NSRegularExpression(pattern: pattern) else { return nil }
+        lock.lock()
+        storage[pattern] = compiled
+        lock.unlock()
+        return compiled
     }
 }
 
@@ -6246,7 +6270,7 @@ private enum MonitorProbe {
     }
 
     static func extractFirstMatch(in text: String, pattern: String) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        guard let regex = RegexCache.shared.expression(for: pattern) else { return nil }
         let range = NSRange(text.startIndex..., in: text)
         guard let match = regex.firstMatch(in: text, range: range),
               let captureRange = Range(match.range(at: 1), in: text)
