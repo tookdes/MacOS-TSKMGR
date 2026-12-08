@@ -659,6 +659,9 @@ final class SystemMonitor: ObservableObject {
     private var lastStartupRefreshDate: Date = .distantPast
     private var isStopping = false
     private var isDiskRefreshEnabled = false
+    private var activeTab: TaskTab = .processes
+    private var activePerformanceSelection: PerfSelection = .cpu
+    private var isCompactPresentation = true
     private var latestSelfRowsByPID: [Int32: ProcessRowData] = [:]
     private var latestStartSecondsByPID: [Int32: UInt64] = [:]
     private var latestParentByPID: [Int32: Int32] = [:]
@@ -874,21 +877,34 @@ final class SystemMonitor: ObservableObject {
         lastSampleUptimeNanoseconds = sampleUptime
 
         refreshCPU(interval: interval)
-        refreshHardwareRails(interval: interval)
+        if activeTab == .performance {
+            refreshHardwareRails(interval: interval)
+        }
         refreshMemory(interval: interval)
         if isDiskRefreshEnabled {
             refreshDisks(interval: interval)
         }
         refreshNetworks(interval: interval)
-        refreshNPUs(ifNeededAt: now)
-        refreshGPUs(ifNeededAt: now)
-        refreshThermal(interval: interval)
-        let frontApps = frontWindowApplications()
+        if shouldRefreshNPUState {
+            refreshNPUs(ifNeededAt: now)
+        }
+        if shouldRefreshGPUState {
+            refreshGPUs(ifNeededAt: now)
+        }
+        if activeTab == .performance {
+            refreshThermal(interval: interval)
+        }
+        let frontApps = shouldCollectVisibleApps ? frontWindowApplications() : []
         let processRefresh = refreshProcesses(interval: interval, frontApps: frontApps)
-        refreshAppHistory(frontApps: frontApps)
-        refreshStartupItems()
-        refreshCurrentUserApps(processRowsByPID: processRefresh.rowsByPID)
-        refreshDetailProcessRows(rowsByPID: processRefresh.rowsByPID, snapshotsByPID: processRefresh.snapshotsByPID)
+        if shouldBuildAppHistory {
+            refreshAppHistory(frontApps: frontApps)
+        }
+        if shouldBuildCurrentUserApps {
+            refreshCurrentUserApps(processRowsByPID: processRefresh.rowsByPID)
+        }
+        if shouldBuildDetailRows {
+            refreshDetailProcessRows(rowsByPID: processRefresh.rowsByPID, snapshotsByPID: processRefresh.snapshotsByPID)
+        }
 
         cpu.processCount = processRefresh.processCount
         cpu.threadCount = processRefresh.threadCount
@@ -896,6 +912,68 @@ final class SystemMonitor: ObservableObject {
         cpu.uptimeText = DisplayFormat.uptime(ProcessInfo.processInfo.systemUptime)
         processRefreshTick &+= 1
         requestSupplementalRefreshes(ifNeededAt: now)
+    }
+
+    private var shouldBuildProcessSections: Bool {
+        isCompactPresentation || activeTab == .processes
+    }
+
+    private var shouldBuildAppHistory: Bool {
+        activeTab == .history
+    }
+
+    private var shouldBuildCurrentUserApps: Bool {
+        activeTab == .users
+    }
+
+    private var shouldBuildDetailRows: Bool {
+        activeTab == .details
+    }
+
+    private var shouldCollectVisibleApps: Bool {
+        shouldBuildProcessSections || shouldBuildAppHistory || shouldBuildCurrentUserApps
+    }
+
+    private var shouldSampleProcessResourceUsage: Bool {
+        shouldBuildProcessSections || shouldBuildCurrentUserApps || shouldBuildDetailRows
+    }
+
+    private var shouldLoadProcessIcons: Bool {
+        shouldBuildProcessSections || shouldBuildCurrentUserApps || shouldBuildDetailRows
+    }
+
+    private var shouldRefreshProcessNetworkTotals: Bool {
+        isCompactPresentation || activeTab == .processes || activeTab == .history || activeTab == .users
+    }
+
+    private var shouldRefreshGPUState: Bool {
+        if gpus.isEmpty { return true }
+        guard activeTab == .performance else { return false }
+        if case .gpu = activePerformanceSelection { return true }
+        return false
+    }
+
+    private var shouldRefreshNPUState: Bool {
+        guard cpuArchitecture != .intelLike else { return false }
+        if aneInfoCache == nil || npus.isEmpty { return true }
+        guard activeTab == .performance else { return false }
+        if case .npu = activePerformanceSelection { return true }
+        return false
+    }
+
+    func setPresentation(tab: TaskTab, compactMode: Bool, performanceSelection: PerfSelection) {
+        let changed = activeTab != tab
+            || isCompactPresentation != compactMode
+            || activePerformanceSelection != performanceSelection
+        activeTab = tab
+        isCompactPresentation = compactMode
+        activePerformanceSelection = performanceSelection
+        guard changed, hasStarted, !isTemporarilyPaused else { return }
+
+        if shouldRefreshGPUState { lastGPUProbeDate = .distantPast }
+        if shouldRefreshNPUState { lastNPUUsageProbeDate = .distantPast }
+        if shouldRefreshProcessNetworkTotals { lastProcessNetworkProbeDate = .distantPast }
+        refresh()
     }
 
     func refreshNow() {
@@ -1004,9 +1082,15 @@ final class SystemMonitor: ObservableObject {
     private func requestSupplementalRefreshes(ifNeededAt now: Date) {
         guard !isStopping else { return }
         scheduleStaticProbeIfNeeded()
-        scheduleProcessNetworkProbe(ifNeededAt: now)
-        scheduleStartupRefresh(ifNeededAt: now)
-        scheduleServicesRefresh(ifNeededAt: now)
+        if shouldRefreshProcessNetworkTotals {
+            scheduleProcessNetworkProbe(ifNeededAt: now)
+        }
+        if activeTab == .startup || startupRows.isEmpty {
+            scheduleStartupRefresh(ifNeededAt: now)
+        }
+        if activeTab == .services || serviceRows.isEmpty {
+            scheduleServicesRefresh(ifNeededAt: now)
+        }
     }
 
     private func cancelSupplementalTasks() {
@@ -1042,13 +1126,15 @@ final class SystemMonitor: ObservableObject {
     private func scheduleProcessNetworkProbe(ifNeededAt now: Date, force: Bool = false) {
         guard !isStopping else { return }
         guard processNetworkProbeTask == nil else { return }
-        let minimumInterval = max(refreshSpeed.interval ?? 1.0, 2.0)
+        guard force || shouldRefreshProcessNetworkTotals || processNetworkTotals.isEmpty else { return }
+        let minimumInterval = max(refreshSpeed.interval ?? 1.0, 3.0)
         guard force || processNetworkTotals.isEmpty || now.timeIntervalSince(lastProcessNetworkProbeDate) >= minimumInterval else { return }
 
+        let collectMetered = activeTab == .history
         lastProcessNetworkProbeDate = now
         processNetworkProbeTask = Task.detached(priority: .utility) {
             let totals = MonitorProbe.collectProcessNetworkSnapshot(interfaceFilter: nil)
-            let meteredTotals = MonitorProbe.collectProcessNetworkSnapshot(interfaceFilter: "expensive")
+            let meteredTotals = collectMetered ? MonitorProbe.collectProcessNetworkSnapshot(interfaceFilter: "expensive") : nil
             let completedUptime = DispatchTime.now().uptimeNanoseconds
             await MainActor.run {
                 self.processNetworkProbeTask = nil
@@ -1061,7 +1147,9 @@ final class SystemMonitor: ObservableObject {
                 }
                 self.lastProcessNetworkSampleUptimeNanoseconds = completedUptime
                 self.processNetworkTotals = totals
-                self.meteredProcessNetworkTotals = meteredTotals
+                if let meteredTotals {
+                    self.meteredProcessNetworkTotals = meteredTotals
+                }
             }
         }
     }
@@ -1441,7 +1529,11 @@ final class SystemMonitor: ObservableObject {
         var totalOpenFilesCount = 0
 
         for pid in pids where pid > 0 {
-            guard let info = processInfo(pid: pid) else { continue }
+            guard let info = processInfo(
+                pid: pid,
+                includeResourceUsage: shouldSampleProcessResourceUsage,
+                includeIcon: shouldLoadProcessIcons
+            ) else { continue }
             snapshotsByPID[pid] = info
             totalThreadCount += info.threadCount
             totalOpenFilesCount += info.openFiles
@@ -1614,16 +1706,18 @@ final class SystemMonitor: ObservableObject {
             return (pid, parent)
         })
 
-        processSections = ProcessTreeBuilder.groupedSections(
-            rowsByPID: namedRows,
-            appPIDs: frontApps.map(\.processIdentifier),
-            appBundlePaths: appBundlePaths,
-            language: language
-        )
-        groupedHelperPIDsByApp = Dictionary(uniqueKeysWithValues: processSections.first(where: { $0.kind == .apps })?.rows.compactMap { row in
-            guard row.isParent else { return nil }
-            return (row.pid, row.children.map(\.pid))
-        } ?? [])
+        if shouldBuildProcessSections {
+            processSections = ProcessTreeBuilder.groupedSections(
+                rowsByPID: namedRows,
+                appPIDs: frontApps.map(\.processIdentifier),
+                appBundlePaths: appBundlePaths,
+                language: language
+            )
+            groupedHelperPIDsByApp = Dictionary(uniqueKeysWithValues: processSections.first(where: { $0.kind == .apps })?.rows.compactMap { row in
+                guard row.isParent else { return nil }
+                return (row.pid, row.children.map(\.pid))
+            } ?? [])
+        }
 
         return ProcessRefreshResult(
             rowsByPID: namedRows,
@@ -2520,7 +2614,7 @@ extension SystemMonitor {
     }
 
     func processCPUSeconds(pid: Int32) -> Double {
-        guard let snapshot = processInfo(pid: pid) else { return 0 }
+        guard let snapshot = processInfo(pid: pid, includeResourceUsage: false, includeIcon: false) else { return 0 }
         return Double(machTicksToNanoseconds(snapshot.totalCPUTime)) / 1_000_000_000.0
     }
 
@@ -3193,7 +3287,7 @@ extension SystemMonitor {
         return Array(buffer.prefix(Int(listedCount))).filter { $0 > 0 }
     }
 
-    func processInfo(pid: Int32) -> ProcessSnapshot? {
+    func processInfo(pid: Int32, includeResourceUsage: Bool = true, includeIcon: Bool = true) -> ProcessSnapshot? {
         var taskInfo = proc_taskinfo()
         let taskResult = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &taskInfo, Int32(MemoryLayout<proc_taskinfo>.size))
         guard taskResult == Int32(MemoryLayout<proc_taskinfo>.size) else { return nil }
@@ -3210,10 +3304,15 @@ extension SystemMonitor {
         let path = pidPath(pid: pid)
 
         var usage = rusage_info_current()
-        let usageResult = withUnsafeMutablePointer(to: &usage) { pointer in
-            pointer.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { rebound in
-                proc_pid_rusage(pid, RUSAGE_INFO_CURRENT, rebound)
+        let usageResult: Int32
+        if includeResourceUsage {
+            usageResult = withUnsafeMutablePointer(to: &usage) { pointer in
+                pointer.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { rebound in
+                    proc_pid_rusage(pid, RUSAGE_INFO_CURRENT, rebound)
+                }
             }
+        } else {
+            usageResult = -1
         }
 
         var archInfo = proc_archinfo()
@@ -3240,7 +3339,7 @@ extension SystemMonitor {
             threadCount: Int(taskInfo.pti_threadnum),
             openFiles: Int(bsdInfo.pbi_nfiles),
             isApplication: app,
-            icon: iconForProcess(path: path),
+            icon: includeIcon ? iconForProcess(path: path) : nil,
             uid: bsdInfo.pbi_uid,
             bsdStatus: bsdInfo.pbi_status,
             flags: bsdInfo.pbi_flags,
