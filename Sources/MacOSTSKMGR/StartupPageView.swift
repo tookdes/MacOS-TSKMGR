@@ -29,6 +29,7 @@ struct StartupPageView: View {
     @State private var ascending = true
     @State private var selectedRowID: String?
     @State private var sortedRowsCache: [StartupItemRowData] = []
+    @State private var actionErrorMessage = ""
 
     var body: some View {
         GeometryReader { proxy in
@@ -102,6 +103,19 @@ struct StartupPageView: View {
             .onChange(of: startupRowsSignature) { _, _ in updateSortedRows() }
             .onChange(of: sortKey) { _, _ in updateSortedRows() }
             .onChange(of: ascending) { _, _ in updateSortedRows() }
+        }
+        .alert(
+            language.text("启动项操作失败", "Startup item action failed"),
+            isPresented: Binding(
+                get: { !actionErrorMessage.isEmpty },
+                set: { if !$0 { actionErrorMessage = "" } }
+            )
+        ) {
+            Button(language.text("确定", "OK"), role: .cancel) {
+                actionErrorMessage = ""
+            }
+        } message: {
+            Text(actionErrorMessage)
         }
     }
 
@@ -242,6 +256,11 @@ struct StartupPageView: View {
             }.value
             if succeeded {
                 monitor.refreshNow()
+            } else {
+                actionErrorMessage = language.text(
+                    "无法修改该启动项。请确认管理员授权并重试。",
+                    "Unable to modify this startup item. Authorize administrator access and try again."
+                )
             }
         }
     }
