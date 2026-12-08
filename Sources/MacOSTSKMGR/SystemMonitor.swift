@@ -247,6 +247,7 @@ private final class ANEIOReportSampler: @unchecked Sendable {
     private let metadata: [ANEIOReportChannelMetadata]
     private let sourceChannels: CFDictionary
     private let selectedChannels: CFMutableArray?
+    private let sampleLock = NSLock()
     private var previousSample: (sample: CFDictionary, time: DispatchTime)?
 
     init?() {
@@ -305,7 +306,7 @@ private final class ANEIOReportSampler: @unchecked Sendable {
         }
 
         self.subscription = subscription
-        self.channels = mutableChannels
+        self.channels = subscriptionChannels?.takeRetainedValue() ?? mutableChannels
         self.metadata = metadata
         self.sourceChannels = copiedChannels
         self.selectedChannels = selected
@@ -316,11 +317,15 @@ private final class ANEIOReportSampler: @unchecked Sendable {
     }
 
     func warmUp() {
+        sampleLock.lock()
+        defer { sampleLock.unlock() }
         guard previousSample == nil else { return }
         previousSample = rawSample()
     }
 
     func sampleMetrics(durationMilliseconds: UInt64, count: Int) -> ANEIOReportMetrics {
+        sampleLock.lock()
+        defer { sampleLock.unlock() }
         let empty = ANEIOReportMetrics(activeTimePercent: 0, watts: 0, dataReadBytesPerSecond: 0, dataWriteBytesPerSecond: 0, dataMovementBytesPerSecond: 0)
         let requestedCount = max(1, min(count, 16))
         if previousSample == nil {
@@ -917,7 +922,8 @@ final class SystemMonitor: ObservableObject {
         isDiskRefreshEnabled = enabled
 
         guard enabled, hasStarted, !isTemporarilyPaused else { return }
-        let interval = max(Date().timeIntervalSince(lastSampleDate), 0.4)
+        let nowUptime = DispatchTime.now().uptimeNanoseconds
+        let interval = max(Double(nowUptime &- lastSampleUptimeNanoseconds) / 1_000_000_000.0, 0.4)
         refreshDisks(interval: interval)
     }
 
@@ -5772,13 +5778,12 @@ private enum MonitorProbe {
     }
 
     static func listPIDs() -> [Int32] {
-        let bufferSize = proc_listallpids(nil, 0)
-        guard bufferSize > 0 else { return [] }
-        let count = bufferSize / Int32(MemoryLayout<pid_t>.size)
-        var buffer = Array(repeating: pid_t(0), count: Int(count))
-        let bytes = proc_listallpids(&buffer, Int32(buffer.count * MemoryLayout<pid_t>.size))
-        guard bytes > 0 else { return [] }
-        return buffer.filter { $0 > 0 }
+        let estimatedCount = proc_listallpids(nil, 0)
+        guard estimatedCount > 0 else { return [] }
+        var buffer = Array(repeating: pid_t(0), count: Int(estimatedCount) + 64)
+        let listedCount = proc_listallpids(&buffer, Int32(buffer.count * MemoryLayout<pid_t>.size))
+        guard listedCount > 0 else { return [] }
+        return Array(buffer.prefix(Int(listedCount))).filter { $0 > 0 }
     }
 
     static func extractFirstMatch(in text: String, pattern: String) -> String? {
