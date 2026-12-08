@@ -674,7 +674,6 @@ final class SystemMonitor: ObservableObject {
     private var servicesProbeTask: Task<Void, Never>?
     private var processSnapshotProbeTask: Task<Void, Never>?
     private var latestProcessProbeSnapshots: [MonitorProbe.ProcessProbeSnapshot] = []
-    private var latestProcessProbeIncludesResourceUsage = false
     private var lastProcessNetworkProbeDate: Date = .distantPast
     private var lastProcessNetworkSampleUptimeNanoseconds: UInt64 = 0
     private var processNetworkSampleInterval: TimeInterval = 1
@@ -732,7 +731,7 @@ final class SystemMonitor: ObservableObject {
         iconCache.removeAllObjects()
     }
 
-    deinit {
+    @MainActor deinit {
         timer?.invalidate()
         staticProbeTask?.cancel()
         processNetworkProbeTask?.cancel()
@@ -1134,7 +1133,6 @@ final class SystemMonitor: ObservableObject {
                 self.processSnapshotProbeTask = nil
                 guard !self.isStopping else { return }
                 self.latestProcessProbeSnapshots = snapshots
-                self.latestProcessProbeIncludesResourceUsage = includeResourceUsage
             }
         }
     }
