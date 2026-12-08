@@ -5,6 +5,7 @@ import Foundation
 enum SafePrivilegedActions {
     private static let osascriptPath = "/usr/bin/osascript"
     private static let systemLaunchDaemonsDirectory = "/Library/LaunchDaemons"
+    private static let globalLaunchAgentsDirectory = "/Library/LaunchAgents"
 
     private static let finderGetInfoScript = """
     on run argv
@@ -20,7 +21,7 @@ enum SafePrivilegedActions {
     private static let privilegedZshScript = """
     on run argv
         if (count of argv) < 1 then error "missing command"
-        do shell script "/bin/zsh -lc " & quoted form of (item 1 of argv) with administrator privileges
+        do shell script "/bin/zsh -c " & quoted form of (item 1 of argv) with administrator privileges
     end run
     """
 
@@ -33,7 +34,33 @@ enum SafePrivilegedActions {
         set theBool to item 4 of argv
         if theAction is not in {"enable", "disable"} then error "invalid action"
         if theBool is not in {"true", "false"} then error "invalid flag"
-        do shell script "/bin/launchctl " & theAction & " " & quoted form of ("system/" & theLabel) & "; /usr/bin/plutil -replace Disabled -bool " & theBool & " " & quoted form of thePath with administrator privileges
+        do shell script "/bin/launchctl " & theAction & " " & quoted form of ("system/" & theLabel) & " && /usr/bin/plutil -replace Disabled -bool " & theBool & " " & quoted form of thePath with administrator privileges
+    end run
+    """
+
+    private static let privilegedLaunchctlScript = """
+    on run argv
+        if (count of argv) < 1 then error "missing launchctl arguments"
+        set commandText to "/bin/launchctl"
+        repeat with arg in argv
+            set commandText to commandText & " " & quoted form of (contents of arg)
+        end repeat
+        do shell script commandText with administrator privileges
+    end run
+    """
+
+    private static let toggleGlobalLaunchAgentScript = """
+    on run argv
+        if (count of argv) < 5 then error "missing arguments"
+        set theAction to item 1 of argv
+        set theTarget to item 2 of argv
+        set thePath to item 3 of argv
+        set theBool to item 4 of argv
+        set theUID to item 5 of argv
+        if theAction is not in {"enable", "disable"} then error "invalid action"
+        if theBool is not in {"true", "false"} then error "invalid flag"
+        set launchTarget to "gui/" & theUID & "/" & theTarget
+        do shell script "/bin/launchctl " & theAction & " " & quoted form of launchTarget & " && /usr/bin/plutil -replace Disabled -bool " & theBool & " " & quoted form of thePath with administrator privileges
     end run
     """
 
@@ -47,6 +74,10 @@ enum SafePrivilegedActions {
 
     static func isTrustedSystemLaunchDaemonPlist(_ path: String) -> Bool {
         canonicalSystemLaunchDaemonPlist(from: path) != nil
+    }
+
+    static func isTrustedGlobalLaunchAgentPlist(_ path: String) -> Bool {
+        canonicalGlobalLaunchAgentPlist(from: path) != nil
     }
 
     static func isTrustedLaunchdLabel(_ label: String) -> Bool {
@@ -70,6 +101,28 @@ enum SafePrivilegedActions {
             arguments: [action, label, canonicalPath, plistFlag],
             wait: true
         ).succeeded
+    }
+
+    @discardableResult
+    static func toggleGlobalLaunchAgent(path: String, label: String, enable: Bool, uid: uid_t = getuid()) -> Bool {
+        guard isTrustedLaunchdLabel(label),
+              let canonicalPath = canonicalGlobalLaunchAgentPlist(from: path)
+        else {
+            return false
+        }
+        let action = enable ? "enable" : "disable"
+        let plistFlag = enable ? "false" : "true"
+        return runOSAScript(
+            toggleGlobalLaunchAgentScript,
+            arguments: [action, label, canonicalPath, plistFlag, String(uid)],
+            wait: true
+        ).succeeded
+    }
+
+    static func runLaunchctlWithAdministratorPrivileges(_ arguments: [String]) -> TaskRunResult {
+        guard !arguments.isEmpty else { return .failure("Invalid launchctl request.") }
+        let result = runOSAScript(privilegedLaunchctlScript, arguments: arguments, wait: true)
+        return result.succeeded ? .success : .failure(privilegeFailureMessage(result.errorText))
     }
 
     static func runCommandWithAdministratorPrivileges(_ command: String) -> TaskRunResult {
@@ -107,6 +160,29 @@ enum SafePrivilegedActions {
         return file.path
     }
 
+    static func canonicalGlobalLaunchAgentPlist(from path: String) -> String? {
+        canonicalPlist(from: path, inside: globalLaunchAgentsDirectory)
+    }
+
+    private static func canonicalPlist(from path: String, inside directoryPath: String) -> String? {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/") else { return nil }
+        let fileManager = FileManager.default
+        var isDirectory: ObjCBool = false
+        guard fileManager.fileExists(atPath: trimmed, isDirectory: &isDirectory), !isDirectory.boolValue else { return nil }
+
+        let directory = URL(fileURLWithPath: directoryPath, isDirectory: true)
+            .standardizedFileURL
+            .resolvingSymlinksInPath()
+        let file = URL(fileURLWithPath: trimmed)
+            .standardizedFileURL
+            .resolvingSymlinksInPath()
+        guard file.pathExtension.lowercased() == "plist",
+              file.deletingLastPathComponent().path == directory.path
+        else { return nil }
+        return file.path
+    }
+
     private struct OSAResult {
         let status: Int32
         let errorText: String
@@ -138,8 +214,8 @@ enum SafePrivilegedActions {
             return OSAResult(status: 0, errorText: "")
         }
 
-        process.waitUntilExit()
         let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
         let errorText = String(data: errorData, encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return OSAResult(status: process.terminationStatus, errorText: errorText)
