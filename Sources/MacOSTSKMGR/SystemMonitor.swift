@@ -3182,6 +3182,9 @@ extension SystemMonitor {
         let appByPID = Dictionary(runningApps.map { ($0.processIdentifier, $0) }, uniquingKeysWith: { _, latest in latest })
 
         var orderedPIDs: [Int32] = []
+        var orderedPIDSet = Set<Int32>()
+        orderedPIDs.reserveCapacity(runningApps.count)
+        orderedPIDSet.reserveCapacity(runningApps.count)
         if let windowInfo = CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
             for window in windowInfo {
                 guard let ownerPID = window[kCGWindowOwnerPID as String] as? Int32 else { continue }
@@ -3199,13 +3202,13 @@ extension SystemMonitor {
                     guard width > 80, height > 60 else { continue }
                 }
 
-                if !orderedPIDs.contains(ownerPID) {
+                if orderedPIDSet.insert(ownerPID).inserted {
                     orderedPIDs.append(ownerPID)
                 }
             }
         }
 
-        for app in runningApps where !orderedPIDs.contains(app.processIdentifier) {
+        for app in runningApps where orderedPIDSet.insert(app.processIdentifier).inserted {
             orderedPIDs.append(app.processIdentifier)
         }
 
