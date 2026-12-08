@@ -963,10 +963,6 @@ final class SystemMonitor: ObservableObject {
         shouldBuildProcessSections || shouldBuildCurrentUserApps || shouldBuildDetailRows
     }
 
-    private var shouldLoadProcessIcons: Bool {
-        shouldBuildProcessSections || shouldBuildCurrentUserApps || shouldBuildDetailRows
-    }
-
     private var shouldRefreshProcessNetworkTotals: Bool {
         isCompactPresentation || activeTab == .processes || activeTab == .history || activeTab == .users
     }
@@ -1591,7 +1587,7 @@ final class SystemMonitor: ObservableObject {
                 threadCount: probe.threadCount,
                 openFiles: probe.openFiles,
                 isApplication: probe.isApplication,
-                icon: shouldLoadProcessIcons ? iconForProcess(path: probe.path) : nil,
+                icon: nil,
                 uid: probe.uid,
                 bsdStatus: probe.bsdStatus,
                 flags: probe.flags,
