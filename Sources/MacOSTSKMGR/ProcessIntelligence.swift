@@ -499,6 +499,22 @@ struct ProcessFilterField: View {
     }
 }
 
+@MainActor
+private enum ProcessInspectorFormatters {
+    static let started: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .short
+        return formatter
+    }()
+
+    static let integer: NumberFormatter = {
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        return formatter
+    }()
+}
+
 struct ProcessInspectorBar: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appLanguage) private var language
@@ -562,10 +578,7 @@ struct ProcessInspectorBar: View {
     private var startedText: String {
         guard row.startSeconds > 0 else { return unavailable }
         let date = Date(timeIntervalSince1970: TimeInterval(row.startSeconds))
-        let formatter = DateFormatter()
-        formatter.dateStyle = .medium
-        formatter.timeStyle = .short
-        return formatter.string(from: date)
+        return ProcessInspectorFormatters.started.string(from: date)
     }
 
     private var uptimeText: String {
@@ -580,9 +593,7 @@ struct ProcessInspectorBar: View {
     }
 
     private var pageFaultsText: String {
-        let formatter = NumberFormatter()
-        formatter.numberStyle = .decimal
-        return formatter.string(from: NSNumber(value: row.pageFaults)) ?? "\(row.pageFaults)"
+        return ProcessInspectorFormatters.integer.string(from: NSNumber(value: row.pageFaults)) ?? "\(row.pageFaults)"
     }
 
     private func inspectorGroup(_ title: String, @ViewBuilder content: () -> some View) -> some View {
