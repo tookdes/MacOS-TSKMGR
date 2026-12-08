@@ -3426,10 +3426,14 @@ struct NetworkDetailsView: View {
             .trailingDivider(AppTheme.separator(colorScheme))
     }
 
-    private func formattedInteger(_ value: UInt64) -> String {
+    private static let integerFormatter: NumberFormatter = {
         let formatter = NumberFormatter()
         formatter.numberStyle = .decimal
-        return formatter.string(from: NSNumber(value: value)) ?? "\(value)"
+        return formatter
+    }()
+
+    private func formattedInteger(_ value: UInt64) -> String {
+        Self.integerFormatter.string(from: NSNumber(value: value)) ?? "\(value)"
     }
 
     private func formattedPercent(_ value: Double) -> String {
