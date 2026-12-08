@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build app
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project MacOSTSKMGR.xcodeproj \
+            -scheme MacOSTSKMGR \
+            -configuration Debug \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+      - name: Build tools
+        run: swift build --package-path Tools
+      - name: Test tools
+        run: swift test --package-path Tools
+      - name: Validate packaging script
+        run: bash -n Tools/package_swift_runtime_app.sh

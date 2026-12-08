@@ -244,7 +244,6 @@ enum ProcessInspector {
             return .failure(mapErrno(errno))
         }
         let recordSize = 8
-        let count = Int(listSize) / recordSize
         let raw = UnsafeMutableRawPointer.allocate(byteCount: max(Int(listSize), recordSize), alignment: 4)
         defer { raw.deallocate() }
         let written = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, raw, listSize)
@@ -301,39 +300,99 @@ enum ProcessInspector {
     }
 
     private static func socketDetail(pid: Int32, fd: Int32) -> String? {
-        let size = 792
-        let raw = UnsafeMutableRawPointer.allocate(byteCount: size, alignment: 8)
-        defer { raw.deallocate() }
-        raw.initializeMemory(as: UInt8.self, repeating: 0, count: size)
-        let written = proc_pidfdinfo(pid, fd, PROC_PIDFDSOCKETINFO, raw, Int32(size))
-        guard written >= 260 else { return nil }
-        let kind = raw.load(fromByteOffset: 256, as: Int32.self)
-        switch kind {
-        case 1, 2:
-            let localPortRaw = raw.load(fromByteOffset: 268, as: Int32.self)
-            let remotePortRaw = raw.load(fromByteOffset: 264, as: Int32.self)
-            let localPort = UInt16(bigEndian: UInt16(truncatingIfNeeded: localPortRaw))
-            let remotePort = UInt16(bigEndian: UInt16(truncatingIfNeeded: remotePortRaw))
-            let localIP = ipv4(from: raw, offset: 312)
-            let remoteIP = ipv4(from: raw, offset: 296)
-            let proto = kind == 2 ? "TCP" : "UDP"
-            if remotePort == 0 || remoteIP == "0.0.0.0" {
-                return "\(proto) \(localIP):\(localPort) LISTEN"
+        var info = socket_fdinfo()
+        let capacity = Int32(MemoryLayout<socket_fdinfo>.stride)
+        let written = withUnsafeMutablePointer(to: &info) {
+            proc_pidfdinfo(pid, fd, PROC_PIDFDSOCKETINFO, $0, capacity)
+        }
+        guard written >= Int32(MemoryLayout<socket_info>.size) else { return nil }
+
+        let socket = info.psi
+        switch Int(socket.soi_kind) {
+        case Int(SOCKINFO_TCP):
+            let tcp = socket.soi_proto.pri_tcp
+            guard let endpoints = decodeInternetSocket(tcp.tcpsi_ini) else { return nil }
+            let state = tcpStateLabel(tcp.tcpsi_state)
+            if tcp.tcpsi_state == 1 {
+                return "\(endpoints.proto) \(endpoints.local):\(endpoints.localPort) LISTEN"
             }
-            return "\(proto) \(localIP):\(localPort) → \(remoteIP):\(remotePort)"
-        case 3:
+            let suffix = state.isEmpty ? "" : " [\(state)]"
+            return "\(endpoints.proto) \(endpoints.local):\(endpoints.localPort) → \(endpoints.remote):\(endpoints.remotePort)\(suffix)"
+        case Int(SOCKINFO_IN):
+            guard let endpoints = decodeInternetSocket(socket.soi_proto.pri_in) else { return nil }
+            if endpoints.remotePort == 0 || isUnspecifiedAddress(endpoints.remote) {
+                return "\(endpoints.proto.replacingOccurrences(of: "TCP", with: "UDP")) \(endpoints.local):\(endpoints.localPort)"
+            }
+            let proto = endpoints.proto.replacingOccurrences(of: "TCP", with: "UDP")
+            return "\(proto) \(endpoints.local):\(endpoints.localPort) → \(endpoints.remote):\(endpoints.remotePort)"
+        case Int(SOCKINFO_UN):
             return "Unix socket"
         default:
-            return "Socket kind \(kind)"
+            return "Socket kind \(socket.soi_kind)"
         }
     }
 
-    private static func ipv4(from raw: UnsafeRawPointer, offset: Int) -> String {
-        let b0 = raw.load(fromByteOffset: offset, as: UInt8.self)
-        let b1 = raw.load(fromByteOffset: offset + 1, as: UInt8.self)
-        let b2 = raw.load(fromByteOffset: offset + 2, as: UInt8.self)
-        let b3 = raw.load(fromByteOffset: offset + 3, as: UInt8.self)
-        return "\(b0).\(b1).\(b2).\(b3)"
+    private static func decodeInternetSocket(
+        _ info: in_sockinfo
+    ) -> (proto: String, local: String, localPort: UInt16, remote: String, remotePort: UInt16)? {
+        let localPort = UInt16(bigEndian: UInt16(truncatingIfNeeded: info.insi_lport))
+        let remotePort = UInt16(bigEndian: UInt16(truncatingIfNeeded: info.insi_fport))
+        if info.insi_vflag & UInt8(INI_IPV4) != 0 {
+            var localAddress = info.insi_laddr.ina_46.i46a_addr4
+            var remoteAddress = info.insi_faddr.ina_46.i46a_addr4
+            return (
+                "TCP4",
+                formatIPv4(&localAddress),
+                localPort,
+                formatIPv4(&remoteAddress),
+                remotePort
+            )
+        }
+        if info.insi_vflag & UInt8(INI_IPV6) != 0 {
+            var localAddress = info.insi_laddr.ina_6
+            var remoteAddress = info.insi_faddr.ina_6
+            return (
+                "TCP6",
+                formatIPv6(&localAddress),
+                localPort,
+                formatIPv6(&remoteAddress),
+                remotePort
+            )
+        }
+        return nil
+    }
+
+    private static func formatIPv4(_ address: inout in_addr) -> String {
+        var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        guard inet_ntop(AF_INET, &address, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil else { return "" }
+        return String(cString: buffer)
+    }
+
+    private static func formatIPv6(_ address: inout in6_addr) -> String {
+        var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        guard inet_ntop(AF_INET6, &address, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil else { return "" }
+        return String(cString: buffer)
+    }
+
+    private static func isUnspecifiedAddress(_ address: String) -> Bool {
+        address == "0.0.0.0" || address == "::" || address.isEmpty
+    }
+
+    private static func tcpStateLabel(_ state: Int32) -> String {
+        switch state {
+        case 0: "CLOSED"
+        case 1: "LISTEN"
+        case 2: "SYN_SENT"
+        case 3: "SYN_RECEIVED"
+        case 4: "ESTABLISHED"
+        case 5: "CLOSE_WAIT"
+        case 6: "FIN_WAIT_1"
+        case 7: "CLOSING"
+        case 8: "LAST_ACK"
+        case 9: "FIN_WAIT_2"
+        case 10: "TIME_WAIT"
+        default: ""
+        }
     }
 
     static func mapErrno(_ code: Int32) -> ProcessInspectionError {
@@ -356,17 +415,19 @@ enum ProcessSampler {
         process.executableURL = URL(fileURLWithPath: "/usr/bin/sample")
         process.arguments = ["\(pid)", "1", "-file", url.path]
         let errorPipe = Pipe()
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
         process.standardError = errorPipe
         do {
             try process.run()
-            process.waitUntilExit()
         } catch {
             return .failure(.unavailable)
         }
+        let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
         if process.terminationStatus == 0, FileManager.default.fileExists(atPath: url.path) {
             return .success(url)
         }
-        let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
         let errorText = String(data: errorData, encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if errorText?.localizedCaseInsensitiveContains("denied") == true {
@@ -438,6 +499,22 @@ struct ProcessFilterField: View {
     }
 }
 
+@MainActor
+private enum ProcessInspectorFormatters {
+    static let started: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .short
+        return formatter
+    }()
+
+    static let integer: NumberFormatter = {
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        return formatter
+    }()
+}
+
 struct ProcessInspectorBar: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appLanguage) private var language
@@ -501,10 +578,7 @@ struct ProcessInspectorBar: View {
     private var startedText: String {
         guard row.startSeconds > 0 else { return unavailable }
         let date = Date(timeIntervalSince1970: TimeInterval(row.startSeconds))
-        let formatter = DateFormatter()
-        formatter.dateStyle = .medium
-        formatter.timeStyle = .short
-        return formatter.string(from: date)
+        return ProcessInspectorFormatters.started.string(from: date)
     }
 
     private var uptimeText: String {
@@ -519,9 +593,7 @@ struct ProcessInspectorBar: View {
     }
 
     private var pageFaultsText: String {
-        let formatter = NumberFormatter()
-        formatter.numberStyle = .decimal
-        return formatter.string(from: NSNumber(value: row.pageFaults)) ?? "\(row.pageFaults)"
+        return ProcessInspectorFormatters.integer.string(from: NSNumber(value: row.pageFaults)) ?? "\(row.pageFaults)"
     }
 
     private func inspectorGroup(_ title: String, @ViewBuilder content: () -> some View) -> some View {

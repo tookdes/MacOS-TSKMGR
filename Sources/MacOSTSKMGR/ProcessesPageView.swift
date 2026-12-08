@@ -305,7 +305,7 @@ struct ProcessesPageView: View {
             } else {
                 Color.clear.frame(width: 12, height: 12)
             }
-            ProcessIconView(icon: visible.row.icon)
+            ProcessIconView(icon: visible.row.icon, path: visible.row.path)
             Text(visible.row.name)
                 .font(.system(size: 13))
                 .lineLimit(1)
@@ -563,12 +563,57 @@ struct ProcessScaledWidths {
     var total: CGFloat { name + cpu + memory + disk + network + power + trend }
 }
 
+@MainActor
+private final class ProcessIconCache {
+    static let shared = ProcessIconCache()
+
+    private let cache = NSCache<NSString, NSImage>()
+
+    private init() {
+        cache.countLimit = 256
+        cache.totalCostLimit = 4 * 1024 * 1024
+    }
+
+    func icon(for path: String) -> NSImage? {
+        guard let resolvedPath = resolvedIconPath(from: path) else { return nil }
+        let key = resolvedPath as NSString
+        if let cached = cache.object(forKey: key) { return cached }
+
+        let source = NSWorkspace.shared.icon(forFile: resolvedPath)
+        let targetSize = NSSize(width: 16, height: 16)
+        let thumbnail = NSImage(size: targetSize)
+        thumbnail.lockFocus()
+        NSGraphicsContext.current?.imageInterpolation = .high
+        source.draw(
+            in: NSRect(origin: .zero, size: targetSize),
+            from: NSRect(origin: .zero, size: source.size),
+            operation: .copy,
+            fraction: 1
+        )
+        thumbnail.unlockFocus()
+        cache.setObject(thumbnail, forKey: key, cost: 16 * 16 * 4 * 4)
+        return thumbnail
+    }
+
+    private func resolvedIconPath(from path: String) -> String? {
+        guard !path.isEmpty else { return nil }
+        if path.hasSuffix(".app") { return path }
+        let nsPath = path as NSString
+        let range = nsPath.range(of: ".app/")
+        if range.location != NSNotFound, let swiftRange = Range(range, in: path) {
+            return String(path[..<swiftRange.upperBound].dropLast())
+        }
+        return path
+    }
+}
+
 struct ProcessIconView: View {
     let icon: NSImage?
+    var path: String = ""
 
     var body: some View {
-        if let icon {
-            Image(nsImage: icon)
+        if let resolved = icon ?? ProcessIconCache.shared.icon(for: path) {
+            Image(nsImage: resolved)
                 .resizable()
                 .interpolation(.high)
                 .frame(width: 16, height: 16)

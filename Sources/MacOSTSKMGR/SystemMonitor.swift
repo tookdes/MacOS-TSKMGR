@@ -83,6 +83,7 @@ private struct SMCKeyData {
 
 final class SMCReader {
     private let connection: UInt32
+    private var keyInfoCache: [String: SMCKeyInfo] = [:]
 
     init?() {
         var iterator: io_iterator_t = 0
@@ -143,7 +144,12 @@ final class SMCReader {
             return Double(Float(bitPattern: UInt32(littleEndian: bits)))
         case "fpe2":
             guard data.count >= 2 else { return nil }
-            return Double((UInt16(data[0]) << 6) | (UInt16(data[1]) >> 2))
+            let raw = (UInt16(data[0]) << 8) | UInt16(data[1])
+            return Double(raw) / 4.0
+        case "sp78":
+            guard data.count >= 2 else { return nil }
+            let raw = (UInt16(data[0]) << 8) | UInt16(data[1])
+            return Double(Int16(bitPattern: raw)) / 256.0
         case "ui8 ":
             return data.isEmpty ? nil : Double(data[0])
         case "ui16":
@@ -179,10 +185,13 @@ final class SMCReader {
     }
 
     private func keyInfo(for key: String) -> SMCKeyInfo? {
+        if let cached = keyInfoCache[key] { return cached }
         var request = SMCKeyData()
         request.key = parseKey(key)
         request.data8 = 9
-        return call(&request)?.keyInfo
+        guard let info = call(&request)?.keyInfo else { return nil }
+        keyInfoCache[key] = info
+        return info
     }
 
     private func readValue(for key: String) -> (String, [UInt8])? {
@@ -208,6 +217,23 @@ final class SMCReader {
         guard let output = call(&request) else { return nil }
         return fourCC(output.key)
     }
+}
+
+private func fixedHistoryShift(_ values: [Double], adding value: Double) -> [Double] {
+    var result = Array(repeating: 0.0, count: 60)
+    if values.count >= 59 {
+        let start = values.count - 59
+        for index in 0..<59 {
+            result[index] = values[start + index]
+        }
+    } else if !values.isEmpty {
+        let start = 59 - values.count
+        for index in values.indices {
+            result[start + index] = values[index]
+        }
+    }
+    result[59] = value
+    return result
 }
 
 private struct ANEIOReportChannelMetadata {
@@ -242,6 +268,7 @@ private final class ANEIOReportSampler: @unchecked Sendable {
     private let metadata: [ANEIOReportChannelMetadata]
     private let sourceChannels: CFDictionary
     private let selectedChannels: CFMutableArray?
+    private let sampleLock = NSLock()
     private var previousSample: (sample: CFDictionary, time: DispatchTime)?
 
     init?() {
@@ -300,7 +327,7 @@ private final class ANEIOReportSampler: @unchecked Sendable {
         }
 
         self.subscription = subscription
-        self.channels = mutableChannels
+        self.channels = subscriptionChannels?.takeRetainedValue() ?? mutableChannels
         self.metadata = metadata
         self.sourceChannels = copiedChannels
         self.selectedChannels = selected
@@ -311,11 +338,15 @@ private final class ANEIOReportSampler: @unchecked Sendable {
     }
 
     func warmUp() {
+        sampleLock.lock()
+        defer { sampleLock.unlock() }
         guard previousSample == nil else { return }
         previousSample = rawSample()
     }
 
     func sampleMetrics(durationMilliseconds: UInt64, count: Int) -> ANEIOReportMetrics {
+        sampleLock.lock()
+        defer { sampleLock.unlock() }
         let empty = ANEIOReportMetrics(activeTimePercent: 0, watts: 0, dataReadBytesPerSecond: 0, dataWriteBytesPerSecond: 0, dataMovementBytesPerSecond: 0)
         let requestedCount = max(1, min(count, 16))
         if previousSample == nil {
@@ -583,6 +614,7 @@ final class SystemMonitor: ObservableObject {
     private var previousCPUSystemTicks: UInt32 = 0
     private var previousCPUIdleTicks: UInt32 = 0
     private var previousCPUNiceTicks: UInt32 = 0
+    private var hasPreviousCPUTicks = false
     private var previousPerCoreLoads: [[UInt32]] = []
     private var previousProcessCPUTime: [Int32: UInt64] = [:]
     private var previousProcessRUsage: [Int32: (read: UInt64, write: UInt64)] = [:]
@@ -605,10 +637,12 @@ final class SystemMonitor: ObservableObject {
     private var socPowerSampler: SoCPowerIOReportSampler?
     private var bandwidthSampler: BandwidthIOReportSampler?
     private var cpuComplexFreqSampler: CPUComplexFreqSampler?
-    private var previousVMCounters: (pageouts: UInt64, swapouts: UInt64, compressions: UInt64, date: Date)?
-    private var lastSampleDate = Date()
+    private var previousVMCounters: (pageouts: UInt64, swapouts: UInt64, compressions: UInt64, uptimeNanoseconds: UInt64)?
+    private var lastSampleUptimeNanoseconds = DispatchTime.now().uptimeNanoseconds
     private let hostPort = mach_host_self()
     private let pageSize: UInt64
+    private let machTimebaseNumer: UInt64
+    private let machTimebaseDenom: UInt64
     private let hostCPULoadInfoCount = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info_data_t>.size / MemoryLayout<integer_t>.size)
     private let hostVMInfo64Count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.size / MemoryLayout<integer_t>.size)
     private let pidPathInfoMaxSize = 4 * Int(MAXPATHLEN)
@@ -638,12 +672,20 @@ final class SystemMonitor: ObservableObject {
     private var npuUsageProbeTask: Task<Void, Never>?
     private var startupProbeTask: Task<Void, Never>?
     private var servicesProbeTask: Task<Void, Never>?
+    private var processSnapshotProbeTask: Task<Void, Never>?
+    private var latestProcessProbeSnapshots: [MonitorProbe.ProcessProbeSnapshot] = []
+    private var latestProcessProbeSnapshotsIncludeResourceUsage = false
     private var lastProcessNetworkProbeDate: Date = .distantPast
+    private var lastProcessNetworkSampleUptimeNanoseconds: UInt64 = 0
+    private var processNetworkSampleInterval: TimeInterval = 1
     private var lastGPUProbeDate: Date = .distantPast
     private var lastNPUUsageProbeDate: Date = .distantPast
     private var lastStartupRefreshDate: Date = .distantPast
     private var isStopping = false
     private var isDiskRefreshEnabled = false
+    private var activeTab: TaskTab = .processes
+    private var activePerformanceSelection: PerfSelection = .cpu
+    private var isCompactPresentation = true
     private var latestSelfRowsByPID: [Int32: ProcessRowData] = [:]
     private var latestStartSecondsByPID: [Int32: UInt64] = [:]
     private var latestParentByPID: [Int32: Int32] = [:]
@@ -661,10 +703,13 @@ final class SystemMonitor: ObservableObject {
         var pageSizeValue: vm_size_t = 0
         host_page_size(hostPort, &pageSizeValue)
         self.pageSize = UInt64(pageSizeValue)
+        var timebase = mach_timebase_info_data_t()
+        mach_timebase_info(&timebase)
+        self.machTimebaseNumer = UInt64(max(timebase.numer, 1))
+        self.machTimebaseDenom = UInt64(max(timebase.denom, 1))
         iconCache.countLimit = 512
         bootstrapStaticInfo()
         rootWholeDiskID = MonitorProbe.rootWholeDiskIdentifierFromMountedRoot()
-        configureANEIOReportIfNeeded()
         configureGPUIOReportIfNeeded()
         configureHardwareIOReportIfNeeded()
     }
@@ -684,6 +729,18 @@ final class SystemMonitor: ObservableObject {
         timer = nil
         cancelSupplementalTasks()
         iconCache.removeAllObjects()
+    }
+
+    deinit {
+        timer?.invalidate()
+        staticProbeTask?.cancel()
+        processNetworkProbeTask?.cancel()
+        gpuProbeTask?.cancel()
+        npuInfoProbeTask?.cancel()
+        npuUsageProbeTask?.cancel()
+        startupProbeTask?.cancel()
+        servicesProbeTask?.cancel()
+        processSnapshotProbeTask?.cancel()
     }
 
     private func configureANEIOReportIfNeeded() {
@@ -839,25 +896,39 @@ final class SystemMonitor: ObservableObject {
     private func refresh() {
         guard !isTemporarilyPaused else { return }
         let now = Date()
-        let interval = max(now.timeIntervalSince(lastSampleDate), 0.4)
-        lastSampleDate = now
+        let sampleUptime = DispatchTime.now().uptimeNanoseconds
+        let interval = max(Double(sampleUptime &- lastSampleUptimeNanoseconds) / 1_000_000_000.0, 0.4)
+        lastSampleUptimeNanoseconds = sampleUptime
 
         refreshCPU(interval: interval)
-        refreshHardwareRails(interval: interval)
+        if activeTab == .performance {
+            refreshHardwareRails(interval: interval)
+        }
         refreshMemory(interval: interval)
         if isDiskRefreshEnabled {
             refreshDisks(interval: interval)
         }
         refreshNetworks(interval: interval)
-        refreshNPUs(ifNeededAt: now)
-        refreshGPUs(ifNeededAt: now)
-        refreshThermal(interval: interval)
-        let frontApps = frontWindowApplications()
+        if shouldRefreshNPUState {
+            refreshNPUs(ifNeededAt: now, includeUsage: shouldSampleNPUUsage)
+        }
+        if shouldRefreshGPUState {
+            refreshGPUs(ifNeededAt: now)
+        }
+        if activeTab == .performance {
+            refreshThermal(interval: interval)
+        }
+        let frontApps = shouldCollectVisibleApps ? frontWindowApplications() : []
         let processRefresh = refreshProcesses(interval: interval, frontApps: frontApps)
-        refreshAppHistory(frontApps: frontApps)
-        refreshStartupItems()
-        refreshCurrentUserApps(processRowsByPID: processRefresh.rowsByPID)
-        refreshDetailProcessRows(rowsByPID: processRefresh.rowsByPID, snapshotsByPID: processRefresh.snapshotsByPID)
+        if shouldBuildAppHistory {
+            refreshAppHistory(frontApps: frontApps)
+        }
+        if shouldBuildCurrentUserApps {
+            refreshCurrentUserApps(processRowsByPID: processRefresh.rowsByPID)
+        }
+        if shouldBuildDetailRows {
+            refreshDetailProcessRows(rowsByPID: processRefresh.rowsByPID, snapshotsByPID: processRefresh.snapshotsByPID)
+        }
 
         cpu.processCount = processRefresh.processCount
         cpu.threadCount = processRefresh.threadCount
@@ -865,6 +936,75 @@ final class SystemMonitor: ObservableObject {
         cpu.uptimeText = DisplayFormat.uptime(ProcessInfo.processInfo.systemUptime)
         processRefreshTick &+= 1
         requestSupplementalRefreshes(ifNeededAt: now)
+    }
+
+    private var shouldBuildProcessSections: Bool {
+        isCompactPresentation || activeTab == .processes
+    }
+
+    private var shouldBuildAppHistory: Bool {
+        activeTab == .history
+    }
+
+    private var shouldBuildCurrentUserApps: Bool {
+        activeTab == .users
+    }
+
+    private var shouldBuildDetailRows: Bool {
+        activeTab == .details
+    }
+
+    private var shouldCollectVisibleApps: Bool {
+        shouldBuildProcessSections || shouldBuildAppHistory || shouldBuildCurrentUserApps
+    }
+
+    private var shouldSampleProcessResourceUsage: Bool {
+        shouldBuildProcessSections || shouldBuildCurrentUserApps || shouldBuildDetailRows
+    }
+
+    private var shouldRefreshProcessNetworkTotals: Bool {
+        isCompactPresentation || activeTab == .processes || activeTab == .history || activeTab == .users
+    }
+
+    private var shouldRefreshGPUState: Bool {
+        if gpus.isEmpty { return true }
+        return shouldSampleGPUUsage
+    }
+
+    private var shouldSampleGPUUsage: Bool {
+        if isCompactPresentation { return true }
+        guard activeTab == .performance else { return false }
+        if case .gpu = activePerformanceSelection { return true }
+        return false
+    }
+
+    private var shouldRefreshNPUState: Bool {
+        guard cpuArchitecture != .intelLike else { return false }
+        if aneInfoCache == nil || npus.isEmpty { return true }
+        return shouldSampleNPUUsage
+    }
+
+    private var shouldSampleNPUUsage: Bool {
+        guard cpuArchitecture != .intelLike else { return false }
+        if isCompactPresentation { return true }
+        guard activeTab == .performance else { return false }
+        if case .npu = activePerformanceSelection { return true }
+        return false
+    }
+
+    func setPresentation(tab: TaskTab, compactMode: Bool, performanceSelection: PerfSelection) {
+        let changed = activeTab != tab
+            || isCompactPresentation != compactMode
+            || activePerformanceSelection != performanceSelection
+        activeTab = tab
+        isCompactPresentation = compactMode
+        activePerformanceSelection = performanceSelection
+        guard changed, hasStarted, !isTemporarilyPaused else { return }
+
+        if shouldRefreshGPUState { lastGPUProbeDate = .distantPast }
+        if shouldRefreshNPUState { lastNPUUsageProbeDate = .distantPast }
+        if shouldRefreshProcessNetworkTotals { lastProcessNetworkProbeDate = .distantPast }
+        refresh()
     }
 
     func refreshNow() {
@@ -891,7 +1031,8 @@ final class SystemMonitor: ObservableObject {
         isDiskRefreshEnabled = enabled
 
         guard enabled, hasStarted, !isTemporarilyPaused else { return }
-        let interval = max(Date().timeIntervalSince(lastSampleDate), 0.4)
+        let nowUptime = DispatchTime.now().uptimeNanoseconds
+        let interval = max(Double(nowUptime &- lastSampleUptimeNanoseconds) / 1_000_000_000.0, 0.4)
         refreshDisks(interval: interval)
     }
 
@@ -947,7 +1088,7 @@ final class SystemMonitor: ObservableObject {
         guard isTemporarilyPaused != paused else { return }
         isTemporarilyPaused = paused
         if !paused {
-            lastSampleDate = Date()
+            lastSampleUptimeNanoseconds = DispatchTime.now().uptimeNanoseconds
             refresh()
         }
     }
@@ -972,9 +1113,15 @@ final class SystemMonitor: ObservableObject {
     private func requestSupplementalRefreshes(ifNeededAt now: Date) {
         guard !isStopping else { return }
         scheduleStaticProbeIfNeeded()
-        scheduleProcessNetworkProbe(ifNeededAt: now)
-        scheduleStartupRefresh(ifNeededAt: now)
-        scheduleServicesRefresh(ifNeededAt: now)
+        if shouldRefreshProcessNetworkTotals {
+            scheduleProcessNetworkProbe(ifNeededAt: now)
+        }
+        if activeTab == .startup || startupRows.isEmpty {
+            scheduleStartupRefresh(ifNeededAt: now)
+        }
+        if activeTab == .services || serviceRows.isEmpty {
+            scheduleServicesRefresh(ifNeededAt: now)
+        }
     }
 
     private func cancelSupplementalTasks() {
@@ -985,6 +1132,22 @@ final class SystemMonitor: ObservableObject {
         npuUsageProbeTask?.cancel()
         startupProbeTask?.cancel()
         servicesProbeTask?.cancel()
+        processSnapshotProbeTask?.cancel()
+    }
+
+    private func scheduleProcessSnapshotProbe(includeResourceUsage: Bool) {
+        guard !isStopping else { return }
+        guard processSnapshotProbeTask == nil else { return }
+
+        processSnapshotProbeTask = Task.detached(priority: .userInitiated) {
+            let snapshots = MonitorProbe.collectProcessSnapshots(includeResourceUsage: includeResourceUsage)
+            await MainActor.run {
+                self.processSnapshotProbeTask = nil
+                guard !self.isStopping else { return }
+                self.latestProcessProbeSnapshots = snapshots
+                self.latestProcessProbeSnapshotsIncludeResourceUsage = includeResourceUsage
+            }
+        }
     }
 
     private func scheduleStaticProbeIfNeeded() {
@@ -1010,18 +1173,30 @@ final class SystemMonitor: ObservableObject {
     private func scheduleProcessNetworkProbe(ifNeededAt now: Date, force: Bool = false) {
         guard !isStopping else { return }
         guard processNetworkProbeTask == nil else { return }
-        let minimumInterval = max(refreshSpeed.interval ?? 1.0, 0.5)
+        guard force || shouldRefreshProcessNetworkTotals || processNetworkTotals.isEmpty else { return }
+        let minimumInterval = max(refreshSpeed.interval ?? 1.0, 3.0)
         guard force || processNetworkTotals.isEmpty || now.timeIntervalSince(lastProcessNetworkProbeDate) >= minimumInterval else { return }
 
+        let collectMetered = activeTab == .history
         lastProcessNetworkProbeDate = now
         processNetworkProbeTask = Task.detached(priority: .utility) {
             let totals = MonitorProbe.collectProcessNetworkSnapshot(interfaceFilter: nil)
-            let meteredTotals = MonitorProbe.collectProcessNetworkSnapshot(interfaceFilter: "expensive")
+            let meteredTotals = collectMetered ? MonitorProbe.collectProcessNetworkSnapshot(interfaceFilter: "expensive") : nil
+            let completedUptime = DispatchTime.now().uptimeNanoseconds
             await MainActor.run {
                 self.processNetworkProbeTask = nil
                 guard !self.isStopping else { return }
+                if self.lastProcessNetworkSampleUptimeNanoseconds != 0 {
+                    self.processNetworkSampleInterval = max(
+                        Double(completedUptime &- self.lastProcessNetworkSampleUptimeNanoseconds) / 1_000_000_000.0,
+                        0.1
+                    )
+                }
+                self.lastProcessNetworkSampleUptimeNanoseconds = completedUptime
                 self.processNetworkTotals = totals
-                self.meteredProcessNetworkTotals = meteredTotals
+                if let meteredTotals {
+                    self.meteredProcessNetworkTotals = meteredTotals
+                }
             }
         }
     }
@@ -1058,7 +1233,7 @@ final class SystemMonitor: ObservableObject {
         }
     }
 
-    private func scheduleNPURefresh(ifNeededAt now: Date, force: Bool = false) {
+    private func scheduleNPURefresh(ifNeededAt now: Date, force: Bool = false, includeUsage: Bool = true) {
         guard !isStopping else { return }
         guard cpuArchitecture != .intelLike else {
             npus = []
@@ -1074,7 +1249,17 @@ final class SystemMonitor: ObservableObject {
                     self.npuInfoProbeTask = nil
                     guard !self.isStopping else { return }
                     self.aneInfoCache = info
+                    if let info, self.npus.isEmpty {
+                        self.npus = [Self.placeholderNPUState(from: info)]
+                    }
                 }
+            }
+            return
+        }
+
+        guard includeUsage else {
+            if let aneInfo = aneInfoCache, npus.isEmpty {
+                npus = [Self.placeholderNPUState(from: aneInfo)]
             }
             return
         }
@@ -1083,6 +1268,7 @@ final class SystemMonitor: ObservableObject {
         let minimumInterval = max(refreshSpeed.interval ?? 1.0, 0.5)
         guard force || npus.isEmpty || now.timeIntervalSince(lastNPUUsageProbeDate) >= minimumInterval else { return }
 
+        configureANEIOReportIfNeeded()
         let aneInfo = aneInfoCache
         let previousNPU = npus.first
         let totalMemory = memory.totalBytes
@@ -1108,6 +1294,37 @@ final class SystemMonitor: ObservableObject {
                 self.npus = nextNPU.map { [$0] } ?? []
             }
         }
+    }
+
+    private static func placeholderNPUState(from info: ANEDeviceInfo) -> NPUState {
+        let emptyHistory = Array(repeating: 0.0, count: 60)
+        return NPUState(
+            id: "npu0",
+            title: "NPU 0",
+            subtitle: info.modelName,
+            modelName: info.modelName,
+            npuCount: info.npuCount,
+            coreCount: info.coreCount,
+            architecture: info.architecture,
+            firmwareLoaded: info.firmwareLoaded,
+            currentPowerState: info.currentPowerState,
+            maxPowerState: info.maxPowerState,
+            activeClientCount: info.activeClientCount,
+            activeTimePercent: 0,
+            powerWatts: 0,
+            peakPowerWatts: 0,
+            dataReadBytesPerSecond: 0,
+            dataWriteBytesPerSecond: 0,
+            dataMovementBytesPerSecond: 0,
+            peakDataMovementBytesPerSecond: 0,
+            neuralFootprintBytes: 0,
+            peakNeuralFootprintBytes: 0,
+            historyActiveTime: emptyHistory,
+            historyPowerWatts: emptyHistory,
+            historyDataMovementBytes: emptyHistory,
+            historyFootprint: emptyHistory,
+            historyMemoryPressure: emptyHistory
+        )
     }
 
     private func scheduleStartupRefresh(ifNeededAt now: Date, force: Bool = false) {
@@ -1183,24 +1400,28 @@ final class SystemMonitor: ObservableObject {
         let system = UInt32(ticks.1)
         let idle = UInt32(ticks.2)
         let nice = UInt32(ticks.3)
-        let deltaUser = cpuTickDelta(current: user, previous: previousCPUUserTicks)
-        let deltaSystem = cpuTickDelta(current: system, previous: previousCPUSystemTicks)
-        let deltaIdle = cpuTickDelta(current: idle, previous: previousCPUIdleTicks)
-        let deltaNice = cpuTickDelta(current: nice, previous: previousCPUNiceTicks)
+        let hadPreviousSample = hasPreviousCPUTicks
+        let deltaUser = hadPreviousSample ? cpuTickDelta(current: user, previous: previousCPUUserTicks) : 0
+        let deltaSystem = hadPreviousSample ? cpuTickDelta(current: system, previous: previousCPUSystemTicks) : 0
+        let deltaIdle = hadPreviousSample ? cpuTickDelta(current: idle, previous: previousCPUIdleTicks) : 0
+        let deltaNice = hadPreviousSample ? cpuTickDelta(current: nice, previous: previousCPUNiceTicks) : 0
         previousCPUUserTicks = user
         previousCPUSystemTicks = system
         previousCPUIdleTicks = idle
         previousCPUNiceTicks = nice
+        hasPreviousCPUTicks = true
         // Keep legacy fields updated for any other readers.
         previousIdleCPUTime = UInt64(idle)
         previousTotalCPUTime = UInt64(user) &+ UInt64(system) &+ UInt64(idle) &+ UInt64(nice)
 
-        let deltaTotal = max(deltaUser + deltaSystem + deltaIdle + deltaNice, 1)
-        let activePercent = Double(deltaTotal - deltaIdle) / Double(deltaTotal) * 100
+        let deltaTotal = deltaUser + deltaSystem + deltaIdle + deltaNice
+        let activePercent = hadPreviousSample && deltaTotal > 0
+            ? Double(deltaTotal - deltaIdle) / Double(deltaTotal) * 100
+            : 0
         cpu.utilizationPercent = max(0, min(activePercent, 100))
         cpu.speedText = currentPrimaryCPUSpeedText()
         cpu.history = shifted(cpu.history, adding: cpu.utilizationPercent)
-        let kernelPercent = deltaTotal > 0 ? Double(deltaSystem) / Double(deltaTotal) * 100 : 0
+        let kernelPercent = hadPreviousSample && deltaTotal > 0 ? Double(deltaSystem) / Double(deltaTotal) * 100 : 0
         cpu.kernelHistory = shifted(cpu.kernelHistory, adding: max(0, min(kernelPercent, 100)))
 
         var processorCount: natural_t = 0
@@ -1290,7 +1511,7 @@ final class SystemMonitor: ObservableObject {
             memory.bandwidthPeakGBs = max(memory.bandwidthPeakGBs * 0.999, max(bw.totalGBs, 1))
             let ceilingSpec = WorkloadBottleneck.bandwidthCeilingGBs(
                 chipName: cpu.modelName,
-                pCoreCount: max(cpu.physicalCores / 2, 1)
+                pCoreCount: Int(sysctlInt("hw.perflevel0.physicalcpu") ?? UInt64(max(cpu.physicalCores / 2, 1)))
             )
             let achievable = max(memory.bandwidthPeakGBs, ceilingSpec > 0 ? ceilingSpec * 0.5 : 0)
             memory.bandwidthChartCeilingGBs = max(achievable, max(bw.totalGBs, 1) * 1.15, 10)
@@ -1357,14 +1578,14 @@ final class SystemMonitor: ObservableObject {
         let pageouts = UInt64(stats.pageouts)
         let swapouts = UInt64(stats.swapouts)
         let compressions = UInt64(stats.compressions)
-        let now = Date()
+        let nowUptime = DispatchTime.now().uptimeNanoseconds
         if let prev = previousVMCounters {
-            let dt = max(now.timeIntervalSince(prev.date), 0.05)
+            let dt = max(Double(nowUptime &- prev.uptimeNanoseconds) / 1_000_000_000.0, 0.05)
             memory.pageOutRate = Double(pageouts >= prev.pageouts ? pageouts - prev.pageouts : 0) / dt
             memory.swapOutRate = Double(swapouts >= prev.swapouts ? swapouts - prev.swapouts : 0) / dt
             memory.compressionRate = Double(compressions >= prev.compressions ? compressions - prev.compressions : 0) / dt
         }
-        previousVMCounters = (pageouts, swapouts, compressions, now)
+        previousVMCounters = (pageouts, swapouts, compressions, nowUptime)
         // Kernel memory pressure via host_statistics / available heuristic.
         let usedFraction = total > 0 ? Double(used) / Double(total) : 0
         memory.pressureCritical = usedFraction > 0.92 || memory.swapOutRate > 50
@@ -1378,12 +1599,15 @@ final class SystemMonitor: ObservableObject {
     }
 
     private func refreshProcesses(interval: TimeInterval, frontApps: [NSRunningApplication]) -> ProcessRefreshResult {
-        let pids = listPIDs()
+        let includeResourceUsage = shouldSampleProcessResourceUsage
+        scheduleProcessSnapshotProbe(includeResourceUsage: includeResourceUsage)
+        let probeSnapshots = latestProcessProbeSnapshots
+        let hasResourceUsage = latestProcessProbeSnapshotsIncludeResourceUsage
         let logicalCores = max(cpu.logicalCores, 1)
         var rowsByPID: [Int32: ProcessRowData] = [:]
-        rowsByPID.reserveCapacity(pids.count)
+        rowsByPID.reserveCapacity(probeSnapshots.count)
         var snapshotsByPID: [Int32: ProcessSnapshot] = [:]
-        snapshotsByPID.reserveCapacity(pids.count)
+        snapshotsByPID.reserveCapacity(probeSnapshots.count)
 
         var newCPUCache: [Int32: UInt64] = [:]
         var newRUsageCache: [Int32: (UInt64, UInt64)] = [:]
@@ -1396,8 +1620,37 @@ final class SystemMonitor: ObservableObject {
         var totalThreadCount = 0
         var totalOpenFilesCount = 0
 
-        for pid in pids where pid > 0 {
-            guard let info = processInfo(pid: pid) else { continue }
+        for probe in probeSnapshots where probe.pid > 0 {
+            let pid = probe.pid
+            let info = ProcessSnapshot(
+                pid: probe.pid,
+                displayName: probe.displayName,
+                path: probe.path,
+                residentSize: probe.residentSize,
+                totalCPUTime: probe.totalCPUTime,
+                diskReadBytes: probe.diskReadBytes,
+                diskWriteBytes: probe.diskWriteBytes,
+                energyNanojoules: probe.energyNanojoules,
+                packageIdleWakeups: probe.packageIdleWakeups,
+                interruptWakeups: probe.interruptWakeups,
+                neuralFootprintBytes: probe.neuralFootprintBytes,
+                instructions: probe.instructions,
+                cycles: probe.cycles,
+                userPTime: probe.userPTime,
+                processCPUType: probe.processCPUType,
+                threadCount: probe.threadCount,
+                openFiles: probe.openFiles,
+                isApplication: probe.isApplication,
+                icon: nil,
+                uid: probe.uid,
+                bsdStatus: probe.bsdStatus,
+                flags: probe.flags,
+                parentPID: probe.parentPID,
+                startSeconds: probe.startSeconds,
+                nice: probe.nice,
+                pageFaults: probe.pageFaults,
+                physFootprintBytes: probe.physFootprintBytes
+            )
             snapshotsByPID[pid] = info
             totalThreadCount += info.threadCount
             totalOpenFilesCount += info.openFiles
@@ -1405,46 +1658,56 @@ final class SystemMonitor: ObservableObject {
             let totalCPU = info.totalCPUTime
             let previousCPU = previousProcessCPUTime[pid] ?? totalCPU
             let cpuDelta = totalCPU >= previousCPU ? totalCPU - previousCPU : 0
-            var cpuPercent = min(max((Double(cpuDelta) / (interval * 1_000_000_000.0)) / Double(logicalCores) * 100, 0), 999)
+            let cpuDeltaNanoseconds = machTicksToNanoseconds(cpuDelta)
+            var cpuPercent = min(max((Double(cpuDeltaNanoseconds) / (interval * 1_000_000_000.0)) / Double(logicalCores) * 100, 0), 999)
             if cpuPercent > 0 && cpuPercent < 0.1 {
                 cpuPercent = 0.1
             }
             newCPUCache[pid] = totalCPU
 
-            let currentDisk: (read: UInt64, write: UInt64) = (info.diskReadBytes, info.diskWriteBytes)
-            let previousDisk = previousProcessRUsage[pid] ?? currentDisk
-            let readDelta = currentDisk.read >= previousDisk.read ? currentDisk.read - previousDisk.read : 0
-            let writeDelta = currentDisk.write >= previousDisk.write ? currentDisk.write - previousDisk.write : 0
-            let diskPerSecond = UInt64(Double(readDelta + writeDelta) / interval)
-            let diskReadPerSecond = UInt64(Double(readDelta) / interval)
-            let diskWritePerSecond = UInt64(Double(writeDelta) / interval)
-            newRUsageCache[pid] = currentDisk
+            var diskPerSecond: UInt64 = 0
+            var diskReadPerSecond: UInt64 = 0
+            var diskWritePerSecond: UInt64 = 0
+            var powerUsageWatts = 0.0
+            var totalWakeupsPerSecond = 0.0
+            var powerTrendWatts = processPowerTrendWatts[pid] ?? 0
 
-            let energyNanojoules = info.energyNanojoules
-            let previousEnergy = previousProcessEnergyNanojoules[pid] ?? energyNanojoules
-            let energyDelta = energyNanojoules >= previousEnergy ? energyNanojoules - previousEnergy : 0
-            let powerUsageWatts = Double(energyDelta) / 1_000_000_000.0 / interval
-            newEnergyCache[pid] = energyNanojoules
+            if hasResourceUsage {
+                let currentDisk: (read: UInt64, write: UInt64) = (info.diskReadBytes, info.diskWriteBytes)
+                let previousDisk = previousProcessRUsage[pid] ?? currentDisk
+                let readDelta = currentDisk.read >= previousDisk.read ? currentDisk.read - previousDisk.read : 0
+                let writeDelta = currentDisk.write >= previousDisk.write ? currentDisk.write - previousDisk.write : 0
+                diskPerSecond = UInt64(Double(readDelta + writeDelta) / interval)
+                diskReadPerSecond = UInt64(Double(readDelta) / interval)
+                diskWritePerSecond = UInt64(Double(writeDelta) / interval)
+                newRUsageCache[pid] = currentDisk
 
-            let packageWakeups = info.packageIdleWakeups
-            let previousPackageWakeups = previousProcessPackageIdleWakeups[pid] ?? packageWakeups
-            let packageWakeupDelta = packageWakeups >= previousPackageWakeups ? packageWakeups - previousPackageWakeups : 0
-            newPackageWakeupCache[pid] = packageWakeups
+                let energyNanojoules = info.energyNanojoules
+                let previousEnergy = previousProcessEnergyNanojoules[pid] ?? energyNanojoules
+                let energyDelta = energyNanojoules >= previousEnergy ? energyNanojoules - previousEnergy : 0
+                powerUsageWatts = Double(energyDelta) / 1_000_000_000.0 / interval
+                newEnergyCache[pid] = energyNanojoules
 
-            let interruptWakeups = info.interruptWakeups
-            let previousInterruptWakeups = previousProcessInterruptWakeups[pid] ?? interruptWakeups
-            let interruptWakeupDelta = interruptWakeups >= previousInterruptWakeups ? interruptWakeups - previousInterruptWakeups : 0
-            newInterruptWakeupCache[pid] = interruptWakeups
+                let packageWakeups = info.packageIdleWakeups
+                let previousPackageWakeups = previousProcessPackageIdleWakeups[pid] ?? packageWakeups
+                let packageWakeupDelta = packageWakeups >= previousPackageWakeups ? packageWakeups - previousPackageWakeups : 0
+                newPackageWakeupCache[pid] = packageWakeups
 
-            let totalWakeupsPerSecond = Double(packageWakeupDelta + interruptWakeupDelta) / interval
-            let previousTrend = processPowerTrendWatts[pid] ?? powerUsageWatts
-            let powerTrendWatts = previousTrend * 0.74 + powerUsageWatts * 0.26
-            nextPowerTrendWatts[pid] = powerTrendWatts
+                let interruptWakeups = info.interruptWakeups
+                let previousInterruptWakeups = previousProcessInterruptWakeups[pid] ?? interruptWakeups
+                let interruptWakeupDelta = interruptWakeups >= previousInterruptWakeups ? interruptWakeups - previousInterruptWakeups : 0
+                newInterruptWakeupCache[pid] = interruptWakeups
+
+                totalWakeupsPerSecond = Double(packageWakeupDelta + interruptWakeupDelta) / interval
+                let previousTrend = processPowerTrendWatts[pid] ?? powerUsageWatts
+                powerTrendWatts = previousTrend * 0.74 + powerUsageWatts * 0.26
+                nextPowerTrendWatts[pid] = powerTrendWatts
+            }
 
             let totalNetworkBytes = processNetworkTotals[pid] ?? 0
             let previousNetworkBytes = previousProcessNetworkTotals[pid] ?? totalNetworkBytes
             let networkDelta = totalNetworkBytes >= previousNetworkBytes ? (totalNetworkBytes - previousNetworkBytes) : UInt64(0)
-            let networkPerSecond = UInt64(Double(networkDelta) / interval)
+            let networkPerSecond = UInt64(Double(networkDelta) / max(processNetworkSampleInterval, 0.1))
             newNetworkCache[pid] = totalNetworkBytes
 
             let row = ProcessRowData(
@@ -1476,7 +1739,7 @@ final class SystemMonitor: ObservableObject {
                 nice: info.nice,
                 pageFaults: info.pageFaults,
                 physFootprintBytes: info.physFootprintBytes,
-                cpuTimeNanoseconds: info.totalCPUTime,
+                cpuTimeNanoseconds: machTicksToNanoseconds(info.totalCPUTime),
                 diskReadBytesPerSecond: diskReadPerSecond,
                 diskWriteBytesPerSecond: diskWritePerSecond,
                 platform: processPlatform(flags: info.flags, processCPUType: info.processCPUType)
@@ -1485,11 +1748,13 @@ final class SystemMonitor: ObservableObject {
         }
 
         previousProcessCPUTime = newCPUCache
-        previousProcessRUsage = newRUsageCache
-        previousProcessEnergyNanojoules = newEnergyCache
-        previousProcessPackageIdleWakeups = newPackageWakeupCache
-        previousProcessInterruptWakeups = newInterruptWakeupCache
-        processPowerTrendWatts = nextPowerTrendWatts
+        if hasResourceUsage {
+            previousProcessRUsage = newRUsageCache
+            previousProcessEnergyNanojoules = newEnergyCache
+            previousProcessPackageIdleWakeups = newPackageWakeupCache
+            previousProcessInterruptWakeups = newInterruptWakeupCache
+            processPowerTrendWatts = nextPowerTrendWatts
+        }
         previousProcessNetworkTotals = newNetworkCache
 
         var namedRows = rowsByPID
@@ -1569,16 +1834,18 @@ final class SystemMonitor: ObservableObject {
             return (pid, parent)
         })
 
-        processSections = ProcessTreeBuilder.groupedSections(
-            rowsByPID: namedRows,
-            appPIDs: frontApps.map(\.processIdentifier),
-            appBundlePaths: appBundlePaths,
-            language: language
-        )
-        groupedHelperPIDsByApp = Dictionary(uniqueKeysWithValues: processSections.first(where: { $0.kind == .apps })?.rows.compactMap { row in
-            guard row.isParent else { return nil }
-            return (row.pid, row.children.map(\.pid))
-        } ?? [])
+        if shouldBuildProcessSections {
+            processSections = ProcessTreeBuilder.groupedSections(
+                rowsByPID: namedRows,
+                appPIDs: frontApps.map(\.processIdentifier),
+                appBundlePaths: appBundlePaths,
+                language: language
+            )
+            groupedHelperPIDsByApp = Dictionary(uniqueKeysWithValues: processSections.first(where: { $0.kind == .apps })?.rows.compactMap { row in
+                guard row.isParent else { return nil }
+                return (row.pid, row.children.map(\.pid))
+            } ?? [])
+        }
 
         return ProcessRefreshResult(
             rowsByPID: namedRows,
@@ -2475,8 +2742,14 @@ extension SystemMonitor {
     }
 
     func processCPUSeconds(pid: Int32) -> Double {
-        guard let snapshot = processInfo(pid: pid) else { return 0 }
-        return Double(snapshot.totalCPUTime) / 1_000_000_000
+        guard let snapshot = latestProcessProbeSnapshots.first(where: { $0.pid == pid }) else { return 0 }
+        return Double(machTicksToNanoseconds(snapshot.totalCPUTime)) / 1_000_000_000.0
+    }
+
+    private func machTicksToNanoseconds(_ ticks: UInt64) -> UInt64 {
+        guard ticks > 0 else { return 0 }
+        let converted = Double(ticks) * Double(machTimebaseNumer) / Double(machTimebaseDenom)
+        return converted >= Double(UInt64.max) ? UInt64.max : UInt64(converted.rounded())
     }
 
     func formatCPUTime(_ totalSeconds: Double) -> String {
@@ -2547,10 +2820,7 @@ extension SystemMonitor {
     }
 
     func launchdGroupForStartupDirectory(_ directory: String) -> String {
-        if directory.contains("LaunchDaemons") {
-            return "system"
-        }
-        return "gui/\(getuid())"
+        MonitorProbe.launchdGroupForStartupDirectory(directory)
     }
 
     func directoryLabel(_ path: String) -> String {
@@ -2562,66 +2832,11 @@ extension SystemMonitor {
     }
 
     func launchdRuntimeEntries(uid: uid_t) -> [LaunchdRuntimeEntry] {
-        let systemEntries = parseLaunchctlPrintDomain("system", group: "system")
-        let guiEntries = parseLaunchctlPrintDomain("gui/\(uid)", group: "gui/\(uid)")
-        var merged: [String: LaunchdRuntimeEntry] = [:]
-
-        for entry in systemEntries + guiEntries {
-            guard shouldIncludeServiceLabel(entry.label) else { continue }
-            let key = serviceCompositeKey(label: entry.label, group: entry.group)
-            merged[key] = entry
-        }
-
-        return Array(merged.values)
+        MonitorProbe.launchdRuntimeEntries(uid: uid)
     }
 
     func parseLaunchctlPrintDomain(_ domain: String, group: String) -> [LaunchdRuntimeEntry] {
-        guard let data = try? Process.runAndCapture("/bin/launchctl", ["print", domain]),
-              let text = String(data: data, encoding: .utf8)
-        else {
-            return []
-        }
-
-        var result: [LaunchdRuntimeEntry] = []
-        var inServicesBlock = false
-
-        for line in text.components(separatedBy: .newlines) {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed == "services = {" {
-                inServicesBlock = true
-                continue
-            }
-            if inServicesBlock, trimmed == "}" {
-                break
-            }
-            guard inServicesBlock else { continue }
-
-            let parts = trimmed.split(whereSeparator: \.isWhitespace)
-            guard parts.count >= 3 else { continue }
-
-            let label = String(parts.last!)
-            guard shouldIncludeServiceLabel(label) else { continue }
-
-            let pidToken = String(parts[0])
-            let stateToken = String(parts[1])
-            let pid: Int32?
-            if let value = Int32(pidToken), value > 0 {
-                pid = value
-            } else {
-                pid = nil
-            }
-
-            result.append(
-                LaunchdRuntimeEntry(
-                    label: label,
-                    pid: pid,
-                    stateToken: stateToken,
-                    group: group
-                )
-            )
-        }
-
-        return result
+        MonitorProbe.parseLaunchctlPrintDomain(domain, group: group)
     }
 
     func launchdPlistMetadata(uid: uid_t) -> [String: LaunchdPlistMetadata] {
@@ -2674,67 +2889,27 @@ extension SystemMonitor {
     }
 
     func launchdGroup(forDirectory directory: String, uid: uid_t) -> String {
-        if directory.contains("LaunchDaemons") {
-            return "system"
-        }
-        return "gui/\(uid)"
+        MonitorProbe.launchdGroup(forDirectory: directory, uid: uid)
     }
 
     func serviceCompositeKey(label: String, group: String) -> String {
-        "\(group)|\(label)"
+        MonitorProbe.serviceCompositeKey(label: label, group: group)
     }
 
     func shouldIncludeServiceLabel(_ label: String) -> Bool {
-        guard !label.isEmpty else { return false }
-        if label.hasPrefix("application.") { return false }
-        if label.hasPrefix("com.apple.xpc.") { return false }
-        return true
+        MonitorProbe.shouldIncludeServiceLabel(label)
     }
 
     func serviceExecutableName(fromProgramPath program: String) -> String {
-        guard !program.isEmpty else { return "" }
-        if program.hasSuffix(".app") {
-            return URL(fileURLWithPath: program).deletingPathExtension().lastPathComponent
-        }
-
-        let nsPath = program as NSString
-        let range = nsPath.range(of: ".app/")
-        if range.location != NSNotFound, let swiftRange = Range(range, in: program) {
-            let appPath = String(program[..<swiftRange.upperBound]).dropLast()
-            let appName = URL(fileURLWithPath: String(appPath)).deletingPathExtension().lastPathComponent
-            if !appName.isEmpty {
-                return appName
-            }
-        }
-
-        return URL(fileURLWithPath: program).lastPathComponent
+        MonitorProbe.serviceExecutableName(fromProgramPath: program)
     }
 
     func serviceNameFallback(label: String) -> String {
-        let parts = label.split(separator: ".")
-        if let last = parts.last, !last.isEmpty {
-            return String(last)
-        }
-        return label
+        MonitorProbe.serviceNameFallback(label: label)
     }
 
     func serviceDescriptionText(label: String, program: String, plist: [String: Any]) -> String {
-        if let bundleName = plist["CFBundleDisplayName"] as? String, !bundleName.isEmpty {
-            return bundleName
-        }
-        if let bundleName = plist["CFBundleName"] as? String, !bundleName.isEmpty {
-            return bundleName
-        }
-        if !program.isEmpty {
-            let executable = serviceExecutableName(fromProgramPath: program)
-            if !executable.isEmpty {
-                return "\(label) (\(executable))"
-            }
-        }
-        if let machServices = plist["MachServices"] as? [String: Any], !machServices.isEmpty {
-            return "\(label) (Mach Service)"
-        }
-        return label
+        MonitorProbe.serviceDescriptionText(label: label, program: program, plist: plist)
     }
 
     func serviceStatusText(pid: Int32?, stateToken: String, disabled: Bool) -> String {
@@ -2742,55 +2917,11 @@ extension SystemMonitor {
     }
 
     func aneDeviceInfo() -> ANEDeviceInfo? {
-        guard cpuArchitecture != .intelLike else {
-            return nil
-        }
-        guard let data = try? Process.runAndCapture("/usr/sbin/ioreg", ["-l", "-w0"]) else {
-            return nil
-        }
-        let text = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
-        guard text.localizedCaseInsensitiveContains("ANE") else { return nil }
-
-        let npuCount = text.localizedCaseInsensitiveContains("ANEDevicePropertyNumANEs") ? 1 : 1
-        let coreCount = 16
-        let modelName = "Apple Neural Engine"
-        let architecture = extractFirstMatch(in: text, pattern: #"ANEDevicePropertyTypeANEArchitectureTypeStr"="([^"]+)""#) ?? "h16g"
-        let firmwareLoaded = text.localizedCaseInsensitiveContains(#""FirmwareLoaded" = Yes"#) || text.localizedCaseInsensitiveContains(#""FirmwareLoaded" = true"#)
-        let aneBlock = extractFirstMatch(in: text, pattern: #"(?s)\+\-o H11ANE .*?\{(.*?)\n\s*\}"#) ?? text
-        let currentPowerState = Int(extractFirstMatch(in: aneBlock, pattern: #""CurrentPowerState"=([0-9]+)"#) ?? "0") ?? 0
-        let maxPowerState = Int(extractFirstMatch(in: aneBlock, pattern: #""MaxPowerState"=([0-9]+)"#) ?? "1") ?? 1
-        let activeClientCount = max(text.components(separatedBy: "IOUserClientCreator").count - 1, 0)
-        let capacityBytes = sysctlInt("hw.memsize").map { max($0, 1_073_741_824) } ?? 1_073_741_824
-        return ANEDeviceInfo(
-            modelName: modelName,
-            npuCount: npuCount,
-            coreCount: coreCount,
-            capacityBytes: capacityBytes,
-            architecture: architecture,
-            firmwareLoaded: firmwareLoaded,
-            currentPowerState: currentPowerState,
-            maxPowerState: maxPowerState,
-            activeClientCount: activeClientCount
-        )
+        MonitorProbe.collectANEDeviceInfo(cpuArchitecture: cpuArchitecture)
     }
 
     func currentNeuralUsageTotals() -> NeuralUsageTotals {
-        let pids = listPIDs()
-        var total: UInt64 = 0
-        var peak: UInt64 = 0
-        for pid in pids where pid > 0 {
-            var usage = rusage_info_current()
-            let usageResult = withUnsafeMutablePointer(to: &usage) { pointer in
-                pointer.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { rebound in
-                    proc_pid_rusage(pid, RUSAGE_INFO_CURRENT, rebound)
-                }
-            }
-            if usageResult == 0 {
-                total += usage.ri_neural_footprint
-                peak = max(peak, usage.ri_interval_max_neural_footprint)
-            }
-        }
-        return NeuralUsageTotals(currentBytes: total, intervalPeakBytes: peak)
+        MonitorProbe.currentNeuralUsageTotals()
     }
 
     func collectThermalSnapshot() -> ThermalSnapshot {
@@ -2936,7 +3067,7 @@ extension SystemMonitor {
             let rawService = CFArrayGetValueAtIndex(services, index)
             guard let service = UnsafeRawPointer(rawService) else { continue }
             guard let nameRef = IOHIDServiceClientCopyProperty(service, "Product" as CFString)?.takeRetainedValue() else { continue }
-            let name = nameRef as! String
+            guard let name = nameRef as? String else { continue }
             guard let event = IOHIDServiceClientCopyEvent(service, 15, 0, 0) else { continue }
             let temp = IOHIDEventGetFloatValue(event, 15 << 16)
             CFReleaseShim(unsafeBitCast(event, to: CFTypeRef.self))
@@ -2968,7 +3099,7 @@ extension SystemMonitor {
             guard let service = UnsafeRawPointer(rawService) else { continue }
 
             guard let nameRef = IOHIDServiceClientCopyProperty(service, "Product" as CFString)?.takeRetainedValue() else { continue }
-            let name = nameRef as! String
+            guard let name = nameRef as? String else { continue }
             let lowercased = name.lowercased()
             guard lowercased.contains("temp") else { continue }
             guard lowercased.contains("nand") || lowercased.contains("ssd") || lowercased.contains("nvme") else { continue }
@@ -3036,12 +3167,7 @@ extension SystemMonitor {
     }
 
     func extractFirstMatch(in text: String, pattern: String) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
-        let range = NSRange(text.startIndex..., in: text)
-        guard let match = regex.firstMatch(in: text, range: range),
-              let captureRange = Range(match.range(at: 1), in: text)
-        else { return nil }
-        return String(text[captureRange])
+        MonitorProbe.extractFirstMatch(in: text, pattern: pattern)
     }
 
     func frontWindowApplications() -> [NSRunningApplication] {
@@ -3056,6 +3182,9 @@ extension SystemMonitor {
         let appByPID = Dictionary(runningApps.map { ($0.processIdentifier, $0) }, uniquingKeysWith: { _, latest in latest })
 
         var orderedPIDs: [Int32] = []
+        var orderedPIDSet = Set<Int32>()
+        orderedPIDs.reserveCapacity(runningApps.count)
+        orderedPIDSet.reserveCapacity(runningApps.count)
         if let windowInfo = CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
             for window in windowInfo {
                 guard let ownerPID = window[kCGWindowOwnerPID as String] as? Int32 else { continue }
@@ -3073,13 +3202,13 @@ extension SystemMonitor {
                     guard width > 80, height > 60 else { continue }
                 }
 
-                if !orderedPIDs.contains(ownerPID) {
+                if orderedPIDSet.insert(ownerPID).inserted {
                     orderedPIDs.append(ownerPID)
                 }
             }
         }
 
-        for app in runningApps where !orderedPIDs.contains(app.processIdentifier) {
+        for app in runningApps where orderedPIDSet.insert(app.processIdentifier).inserted {
             orderedPIDs.append(app.processIdentifier)
         }
 
@@ -3103,6 +3232,14 @@ extension SystemMonitor {
 
     func startSeconds(for pid: Int32) -> UInt64? {
         latestStartSecondsByPID[pid]
+    }
+
+    func currentStartSeconds(for pid: Int32) -> UInt64? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        let result = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size)
+        guard result == size else { return nil }
+        return UInt64(info.pbi_start_tvsec)
     }
 
     func selfProcessRow(pid: Int32) -> ProcessRowData? {
@@ -3134,16 +3271,15 @@ extension SystemMonitor {
     }
 
     func listPIDs() -> [Int32] {
-        let bufferSize = proc_listallpids(nil, 0)
-        guard bufferSize > 0 else { return [] }
-        let count = bufferSize / Int32(MemoryLayout<pid_t>.size)
-        var buffer = Array(repeating: pid_t(0), count: Int(count))
-        let bytes = proc_listallpids(&buffer, Int32(buffer.count * MemoryLayout<pid_t>.size))
-        guard bytes > 0 else { return [] }
-        return buffer.filter { $0 > 0 }
+        let estimatedCount = proc_listallpids(nil, 0)
+        guard estimatedCount > 0 else { return [] }
+        var buffer = Array(repeating: pid_t(0), count: Int(estimatedCount) + 64)
+        let listedCount = proc_listallpids(&buffer, Int32(buffer.count * MemoryLayout<pid_t>.size))
+        guard listedCount > 0 else { return [] }
+        return Array(buffer.prefix(Int(listedCount))).filter { $0 > 0 }
     }
 
-    func processInfo(pid: Int32) -> ProcessSnapshot? {
+    func processInfo(pid: Int32, includeResourceUsage: Bool = true, includeIcon: Bool = true) -> ProcessSnapshot? {
         var taskInfo = proc_taskinfo()
         let taskResult = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &taskInfo, Int32(MemoryLayout<proc_taskinfo>.size))
         guard taskResult == Int32(MemoryLayout<proc_taskinfo>.size) else { return nil }
@@ -3160,10 +3296,15 @@ extension SystemMonitor {
         let path = pidPath(pid: pid)
 
         var usage = rusage_info_current()
-        let usageResult = withUnsafeMutablePointer(to: &usage) { pointer in
-            pointer.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { rebound in
-                proc_pid_rusage(pid, RUSAGE_INFO_CURRENT, rebound)
+        let usageResult: Int32
+        if includeResourceUsage {
+            usageResult = withUnsafeMutablePointer(to: &usage) { pointer in
+                pointer.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { rebound in
+                    proc_pid_rusage(pid, RUSAGE_INFO_CURRENT, rebound)
+                }
             }
+        } else {
+            usageResult = -1
         }
 
         var archInfo = proc_archinfo()
@@ -3190,7 +3331,7 @@ extension SystemMonitor {
             threadCount: Int(taskInfo.pti_threadnum),
             openFiles: Int(bsdInfo.pbi_nfiles),
             isApplication: app,
-            icon: iconForProcess(path: path),
+            icon: includeIcon ? iconForProcess(path: path) : nil,
             uid: bsdInfo.pbi_uid,
             bsdStatus: bsdInfo.pbi_status,
             flags: bsdInfo.pbi_flags,
@@ -3207,7 +3348,7 @@ extension SystemMonitor {
         let delta = totalCPUTime >= previousCPU ? totalCPUTime - previousCPU : 0
         let logicalCores = max(cpu.logicalCores, 1)
         let intervalSeconds = max(refreshSpeed.interval ?? 1.0, 0.5)
-        let cpuSeconds = Double(delta) / 1_000_000_000.0
+        let cpuSeconds = Double(machTicksToNanoseconds(delta)) / 1_000_000_000.0
         let rawPercent = (cpuSeconds / intervalSeconds / Double(logicalCores)) * 100
         var cpuPercent = min(max(rawPercent, 0), 999)
         if cpuPercent > 0 && cpuPercent < 0.1 {
@@ -3249,10 +3390,7 @@ extension SystemMonitor {
 
         switch cpuArchitecture {
         case .appleSilicon:
-            if is64Bit {
-                return "Rosetta 2"
-            }
-            return "ARM64"
+            return is64Bit ? "ARM64" : "32-bit"
         case .intelLike, .unknown:
             return is64Bit ? "64-bit" : "32-bit"
         }
@@ -3543,16 +3681,7 @@ extension SystemMonitor {
     }
 
     func metalLabel(from raw: String) -> String {
-        switch raw {
-        case "spdisplays_metal4":
-            return "Metal 4"
-        case "spdisplays_metal3":
-            return "Metal 3"
-        case "spdisplays_metal2":
-            return "Metal 2"
-        default:
-            return raw.isEmpty ? "Metal" : raw
-        }
+        MonitorProbe.metalLabel(from: raw)
     }
 
     func diskMetadata() -> [DiskMeta] {
@@ -3649,44 +3778,12 @@ extension SystemMonitor {
         service: io_registry_entry_t,
         media: io_registry_entry_t
     ) -> String {
-        let registryHints = registryHintStrings(for: service) + registryHintStrings(for: media)
-
-        if let info = diskutilInfo(deviceIdentifier: deviceIdentifier) {
-            let isInternal = (info["Internal"] as? Bool) ?? false
-            let removableExternal = (info["RemovableMediaOrExternalDevice"] as? Bool) ?? false
-            let removableMedia = (info["RemovableMedia"] as? Bool) ?? false
-            let ejectable = (info["Ejectable"] as? Bool) ?? false
-            let busProtocol = (info["BusProtocol"] as? String) ?? ""
-            let deviceTreePath = (info["DeviceTreePath"] as? String) ?? ""
-            let solidState = (info["SolidState"] as? Bool) ?? model.localizedCaseInsensitiveContains("SSD")
-
-            if !isInternal || removableExternal || removableMedia || ejectable {
-                return "Removable"
-            }
-
-            return normalizedInternalDiskInterface(
-                busProtocol: busProtocol,
-                deviceTreePath: deviceTreePath,
-                solidState: solidState,
-                registryHints: registryHints
-            )
-        }
-
-        let removable = (mediaProps["Removable"] as? Bool) ?? false || ((mediaProps["Ejectable"] as? Bool) ?? false)
-        if removable {
-            return "Removable"
-        }
-
-        if isLikelyExternalDisk(registryHints: registryHints) {
-            return "Removable"
-        }
-
-        return normalizedInternalDiskInterface(
-            busProtocol: "",
-            deviceTreePath: "",
-            solidState: model.localizedCaseInsensitiveContains("SSD"),
-            registryHints: registryHints,
-            fallbackLabel: "Unknown"
+        MonitorProbe.resolveDiskKind(
+            deviceIdentifier: deviceIdentifier,
+            mediaProps: mediaProps,
+            model: model,
+            service: service,
+            media: media
         )
     }
 
@@ -3715,10 +3812,7 @@ extension SystemMonitor {
     }
 
     private func diskutilInfo(deviceIdentifier: String) -> [String: Any]? {
-        guard let data = try? Process.runAndCapture("/usr/sbin/diskutil", ["info", "-plist", "/dev/\(deviceIdentifier)"]) else {
-            return nil
-        }
-        return (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any]
+        MonitorProbe.diskutilInfo(deviceIdentifier: deviceIdentifier)
     }
 
     private func probeDetailedDiskMetadata(forDiskID diskID: String) -> DiskDetailMetadata? {
@@ -3774,54 +3868,17 @@ extension SystemMonitor {
         registryHints: [String],
         fallbackLabel: String = "Internal"
     ) -> String {
-        let lowerBus = busProtocol.lowercased()
-        let lowerTreePath = deviceTreePath.lowercased()
-        let lowerHints = registryHints.joined(separator: " ").lowercased()
-        let combinedHints = [lowerBus, lowerTreePath, lowerHints]
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
-
-        if combinedHints.contains("ionvmefamily")
-            || combinedHints.contains("nvmexpress")
-            || combinedHints.contains("ioembeddednvmeblockdevice")
-            || combinedHints.contains("appleembeddednvmetemperaturesensor")
-            || combinedHints.contains("nvme")
-            || combinedHints.contains("appleans")
-            || combinedHints.contains("apple fabric")
-        {
-            return "NVMe"
-        }
-        if solidState && (combinedHints.contains("pci") || combinedHints.contains("pcie")) {
-            return "NVMe"
-        }
-        if combinedHints.contains("sata")
-            || combinedHints.contains("ata")
-            || combinedHints.contains("ahci")
-        {
-            return "SATA"
-        }
-        if combinedHints.contains("ide") {
-            return "IDE"
-        }
-        return busProtocol.isEmpty ? fallbackLabel : busProtocol
+        MonitorProbe.normalizedInternalDiskInterface(
+            busProtocol: busProtocol,
+            deviceTreePath: deviceTreePath,
+            solidState: solidState,
+            registryHints: registryHints,
+            fallbackLabel: fallbackLabel
+        )
     }
 
     private func isLikelyExternalDisk(registryHints: [String]) -> Bool {
-        let combinedHints = registryHints.joined(separator: " ").lowercased()
-        let externalMarkers = [
-            "external",
-            "usb",
-            "thunderbolt",
-            "firewire",
-            "sdxc",
-            "sd card",
-            "card reader",
-            "cardreader",
-            "mass storage",
-            "removable",
-            "portable"
-        ]
-        return externalMarkers.contains { combinedHints.contains($0) }
+        MonitorProbe.isLikelyExternalDisk(registryHints: registryHints)
     }
 
     /// Disk Utility "磁盘映像" / virtual disk-image media (and APFS containers stacked on them).
@@ -3988,92 +4045,19 @@ extension SystemMonitor {
     }
 
     private func registryHintStrings(for entry: io_registry_entry_t, maxDepth: Int = 8) -> [String] {
-        var hints: [String] = []
-        var current = entry
-        var depth = 0
-        var releaseCurrent = false
-
-        while current != 0, depth < maxDepth {
-            hints.append(ioRegistryName(current))
-            appendRegistryHintProperties(from: current, into: &hints)
-
-            var parent: io_registry_entry_t = 0
-            guard IORegistryEntryGetParentEntry(current, kIOServicePlane, &parent) == KERN_SUCCESS, parent != 0 else {
-                break
-            }
-
-            if releaseCurrent {
-                IOObjectRelease(current)
-            }
-            current = parent
-            releaseCurrent = true
-            depth += 1
-        }
-
-        if releaseCurrent, current != 0 {
-            IOObjectRelease(current)
-        }
-
-        return hints
+        MonitorProbe.registryHintStrings(for: entry, maxDepth: maxDepth)
     }
 
     private func appendRegistryHintProperties(from entry: io_registry_entry_t, into hints: inout [String]) {
-        let properties = registryProperties(entry)
-        let stringKeys = [
-            "IOClass",
-            "CFBundleIdentifier",
-            "Physical Interconnect",
-            "Physical Interconnect Location",
-            "device-type",
-            "Protocol",
-            "Model Number",
-            "MediaName"
-        ]
-
-        for key in stringKeys {
-            if let value = properties[key] as? String, !value.isEmpty {
-                hints.append(value)
-            }
-        }
-
-        if let protocolCharacteristics = properties["Protocol Characteristics"] as? [String: Any] {
-            if let interconnect = protocolCharacteristics["Physical Interconnect"] as? String, !interconnect.isEmpty {
-                hints.append(interconnect)
-            }
-            if let location = protocolCharacteristics["Physical Interconnect Location"] as? String, !location.isEmpty {
-                hints.append(location)
-            }
-        }
+        MonitorProbe.appendRegistryHintProperties(from: entry, into: &hints)
     }
 
     func wholeMediaChild(of service: io_registry_entry_t) -> io_registry_entry_t? {
-        var iterator: io_iterator_t = 0
-        guard IORegistryEntryGetChildIterator(service, kIOServicePlane, &iterator) == KERN_SUCCESS else {
-            return nil
-        }
-        defer { IOObjectRelease(iterator) }
-
-        while true {
-            let child = IOIteratorNext(iterator)
-            if child == 0 { break }
-            let props = registryProperties(child)
-            if let bsd = props["BSD Name"] as? String, !bsd.isEmpty, (props["Whole"] as? Bool) == true {
-                return child
-            }
-            IOObjectRelease(child)
-        }
-
-        return nil
+        MonitorProbe.wholeMediaChild(of: service)
     }
 
     func registryProperties(_ entry: io_registry_entry_t) -> [String: Any] {
-        var properties: Unmanaged<CFMutableDictionary>?
-        guard IORegistryEntryCreateCFProperties(entry, &properties, kCFAllocatorDefault, 0) == KERN_SUCCESS,
-              let dictionary = properties?.takeRetainedValue() as? [String: Any]
-        else {
-            return [:]
-        }
-        return dictionary
+        MonitorProbe.registryProperties(entry)
     }
 
     func registryPropertyDictionary(_ entry: io_registry_entry_t, key: String) -> [String: Any]? {
@@ -4119,76 +4103,15 @@ extension SystemMonitor {
     }
 
     func loadHardwarePortMap() -> [String: String] {
-        guard let data = try? Process.runAndCapture("/usr/sbin/networksetup", ["-listallhardwareports"]),
-              let text = String(data: data, encoding: .utf8)
-        else {
-            return [:]
-        }
-
-        var result: [String: String] = [:]
-        var currentPort: String?
-
-        for line in text.components(separatedBy: .newlines) {
-            if line.hasPrefix("Hardware Port:") {
-                currentPort = line.replacingOccurrences(of: "Hardware Port:", with: "").trimmingCharacters(in: .whitespaces)
-            } else if line.hasPrefix("Device:"), let currentPort {
-                let device = line.replacingOccurrences(of: "Device:", with: "").trimmingCharacters(in: .whitespaces)
-                if !device.isEmpty {
-                    result[device] = currentPort
-                }
-            }
-        }
-
-        return result
+        MonitorProbe.loadHardwarePortMap()
     }
 
     func mountedDiskInfoByWholeDisk() -> [String: (availableBytes: UInt64, label: String)] {
-        let manager = FileManager.default
-        let keys: Set<URLResourceKey> = [.volumeLocalizedNameKey, .volumeNameKey, .volumeAvailableCapacityKey]
-        let urls = manager.mountedVolumeURLs(includingResourceValuesForKeys: Array(keys), options: [.skipHiddenVolumes]) ?? []
-        var result: [String: (availableBytes: UInt64, label: String)] = [:]
-
-        for url in urls {
-            var stats = statfs()
-            guard statfs(url.path, &stats) == 0 else { continue }
-            let source = withUnsafePointer(to: &stats.f_mntfromname) {
-                $0.withMemoryRebound(to: CChar.self, capacity: Int(MNAMELEN)) { pointer in
-                    String(cString: pointer)
-                }
-            }
-            guard let wholeDisk = wholeDiskIdentifier(fromDevicePath: source) else { continue }
-
-            let values = try? url.resourceValues(forKeys: keys)
-            let label = values?.volumeLocalizedName ?? values?.volumeName ?? url.lastPathComponent
-            let available = UInt64(values?.volumeAvailableCapacity ?? 0)
-
-            if var existing = result[wholeDisk] {
-                existing.availableBytes += available
-                if existing.label == wholeDisk {
-                    existing.label = label
-                }
-                result[wholeDisk] = existing
-            } else {
-                result[wholeDisk] = (available, label)
-            }
-        }
-
-        return result
+        MonitorProbe.mountedDiskInfoByWholeDisk()
     }
 
     func wholeDiskIdentifier(fromDevicePath devicePath: String) -> String? {
-        guard devicePath.hasPrefix("/dev/disk") else { return nil }
-        let raw = String(devicePath.dropFirst("/dev/".count))
-        let prefix = "disk"
-        guard raw.hasPrefix(prefix) else { return nil }
-
-        var result = prefix
-        var index = raw.index(raw.startIndex, offsetBy: prefix.count)
-        while index < raw.endIndex, raw[index].isNumber {
-            result.append(raw[index])
-            index = raw.index(after: index)
-        }
-        return result.count > prefix.count ? result : raw
+        MonitorProbe.wholeDiskIdentifier(fromDevicePath: devicePath)
     }
 
     func swapUsageBytes() -> UInt64 {
@@ -4208,22 +4131,11 @@ extension SystemMonitor {
     }
 
     func sysctlInt(_ name: String) -> UInt64? {
-        var value: UInt64 = 0
-        var size = MemoryLayout<UInt64>.size
-        guard sysctlbyname(name, &value, &size, nil, 0) == 0 else { return nil }
-        return value
+        MonitorProbe.sysctlInt(name)
     }
 
     func shifted(_ values: [Double], adding value: Double) -> [Double] {
-        var history = values
-        if history.isEmpty {
-            history = Array(repeating: 0, count: 60)
-        }
-        history.append(value)
-        if history.count > 60 {
-            history.removeFirst(history.count - 60)
-        }
-        return history
+        MonitorProbe.shifted(values, adding: value)
     }
 
     func percent(_ value: UInt64, _ total: UInt64) -> Double {
@@ -4472,23 +4384,429 @@ private extension Array {
     }
 }
 
+private final class RegexCache: @unchecked Sendable {
+    static let shared = RegexCache()
+
+    private let lock = NSLock()
+    private var storage: [String: NSRegularExpression] = [:]
+
+    private init() {}
+
+    func expression(for pattern: String) -> NSRegularExpression? {
+        lock.lock()
+        if let cached = storage[pattern] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        guard let compiled = try? NSRegularExpression(pattern: pattern) else { return nil }
+        lock.lock()
+        storage[pattern] = compiled
+        lock.unlock()
+        return compiled
+    }
+}
+
+private final class ProcessCaptureState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+    private var exceededLimit = false
+
+    func append(_ chunk: Data, maxBytes: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !exceededLimit else { return false }
+        if data.count + chunk.count > maxBytes {
+            let remaining = max(0, maxBytes - data.count)
+            if remaining > 0 {
+                data.append(chunk.prefix(remaining))
+            }
+            exceededLimit = true
+            return false
+        }
+        data.append(chunk)
+        return true
+    }
+
+    func snapshot() -> (data: Data, exceededLimit: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (data, exceededLimit)
+    }
+}
+
+private final class SendableProcessBox: @unchecked Sendable {
+    let process: Process
+    init(_ process: Process) { self.process = process }
+}
+
 extension Process {
-    static func runAndCapture(_ launchPath: String, _ arguments: [String]) throws -> Data {
+    static func runAndCapture(
+        _ launchPath: String,
+        _ arguments: [String],
+        maxBytes: Int = 4 * 1024 * 1024,
+        timeout: TimeInterval = 15
+    ) throws -> Data {
         let process = Process()
+        let processBox = SendableProcessBox(process)
         let pipe = Pipe()
-        let errorPipe = Pipe()
+        let state = ProcessCaptureState()
+        let finished = DispatchSemaphore(value: 0)
+
         process.executableURL = URL(fileURLWithPath: launchPath)
         process.arguments = arguments
+        process.standardInput = FileHandle.nullDevice
         process.standardOutput = pipe
-        process.standardError = errorPipe
-        try process.run()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.standardError = FileHandle.nullDevice
+
+        pipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            guard !chunk.isEmpty else { return }
+            if !state.append(chunk, maxBytes: maxBytes), processBox.process.isRunning {
+                processBox.process.terminate()
+            }
+        }
+        process.terminationHandler = { _ in finished.signal() }
+
+        do {
+            try process.run()
+        } catch {
+            pipe.fileHandleForReading.readabilityHandler = nil
+            throw error
+        }
+
+        let deadlineUptime = DispatchTime.now().uptimeNanoseconds
+            &+ UInt64(max(timeout, 0.1) * 1_000_000_000.0)
+        var finishedNormally = false
+        while !finishedNormally {
+            if finished.wait(timeout: .now() + .milliseconds(100)) == .success {
+                finishedNormally = true
+                break
+            }
+            if Task<Never, Never>.isCancelled {
+                if process.isRunning { process.terminate() }
+                _ = finished.wait(timeout: .now() + 1)
+                if process.isRunning {
+                    Darwin.kill(process.processIdentifier, SIGKILL)
+                    process.waitUntilExit()
+                }
+                pipe.fileHandleForReading.readabilityHandler = nil
+                throw CancellationError()
+            }
+            if DispatchTime.now().uptimeNanoseconds >= deadlineUptime {
+                if process.isRunning { process.terminate() }
+                _ = finished.wait(timeout: .now() + 1)
+                if process.isRunning {
+                    Darwin.kill(process.processIdentifier, SIGKILL)
+                    process.waitUntilExit()
+                }
+                pipe.fileHandleForReading.readabilityHandler = nil
+                throw NSError(
+                    domain: "MacOSTSKMGR.Process",
+                    code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "Process timed out."]
+                )
+            }
+        }
+
         process.waitUntilExit()
-        return data
+        pipe.fileHandleForReading.readabilityHandler = nil
+        let trailing = pipe.fileHandleForReading.readDataToEndOfFile()
+        _ = state.append(trailing, maxBytes: maxBytes)
+        let snapshot = state.snapshot()
+        if snapshot.exceededLimit {
+            throw NSError(
+                domain: "MacOSTSKMGR.Process",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "Process output exceeded the configured limit."]
+            )
+        }
+        return snapshot.data
     }
 }
 
 private enum MonitorProbe {
+    struct ProcessProbeSnapshot: Sendable {
+        let pid: Int32
+        let displayName: String
+        let path: String
+        let residentSize: UInt64
+        let totalCPUTime: UInt64
+        let diskReadBytes: UInt64
+        let diskWriteBytes: UInt64
+        let energyNanojoules: UInt64
+        let packageIdleWakeups: UInt64
+        let interruptWakeups: UInt64
+        let neuralFootprintBytes: UInt64
+        let instructions: UInt64
+        let cycles: UInt64
+        let userPTime: UInt64
+        let processCPUType: cpu_type_t?
+        let threadCount: Int
+        let openFiles: Int
+        let isApplication: Bool
+        let uid: uid_t
+        let bsdStatus: UInt32
+        let flags: UInt32
+        let parentPID: Int32
+        let startSeconds: UInt64
+        let nice: Int32
+        let pageFaults: UInt64
+        let physFootprintBytes: UInt64
+    }
+
+    private struct ProcessStaticMetadata: Sendable {
+        let startSeconds: UInt64
+        let startMicroseconds: UInt64
+        let displayName: String
+        let path: String
+        let isApplication: Bool
+        let processCPUType: cpu_type_t?
+    }
+
+    private final class ProcessSnapshotSampler: @unchecked Sendable {
+        private let lock = NSLock()
+        private var metadataByPID: [Int32: ProcessStaticMetadata] = [:]
+
+        func snapshots(includeResourceUsage: Bool) -> [ProcessProbeSnapshot] {
+            lock.lock()
+            defer { lock.unlock() }
+
+            let pids = Self.listPIDs()
+            var activePIDs = Set<Int32>()
+            activePIDs.reserveCapacity(pids.count)
+            var result: [ProcessProbeSnapshot] = []
+            result.reserveCapacity(pids.count)
+
+            for pid in pids where pid > 0 {
+                activePIDs.insert(pid)
+                if let snapshot = processInfo(pid: pid, includeResourceUsage: includeResourceUsage) {
+                    result.append(snapshot)
+                }
+            }
+            metadataByPID = metadataByPID.filter { activePIDs.contains($0.key) }
+            return result
+        }
+
+        private static func listPIDs() -> [Int32] {
+            let estimatedCount = proc_listallpids(nil, 0)
+            guard estimatedCount > 0 else { return [] }
+            var buffer = Array(repeating: pid_t(0), count: Int(estimatedCount) + 64)
+            let listedCount = proc_listallpids(&buffer, Int32(buffer.count * MemoryLayout<pid_t>.size))
+            guard listedCount > 0 else { return [] }
+            return Array(buffer.prefix(Int(listedCount))).filter { $0 > 0 }
+        }
+
+        private func processInfo(pid: Int32, includeResourceUsage: Bool) -> ProcessProbeSnapshot? {
+            var taskInfo = proc_taskinfo()
+            let taskResult = proc_pidinfo(
+                pid, PROC_PIDTASKINFO, 0, &taskInfo, Int32(MemoryLayout<proc_taskinfo>.size)
+            )
+            guard taskResult == Int32(MemoryLayout<proc_taskinfo>.size) else { return nil }
+
+            var bsdInfo = proc_bsdinfo()
+            let bsdResult = proc_pidinfo(
+                pid, PROC_PIDTBSDINFO, 0, &bsdInfo, Int32(MemoryLayout<proc_bsdinfo>.size)
+            )
+            guard bsdResult == Int32(MemoryLayout<proc_bsdinfo>.size) else { return nil }
+
+            var usage = rusage_info_current()
+            let usageResult: Int32
+            if includeResourceUsage {
+                usageResult = withUnsafeMutablePointer(to: &usage) { pointer in
+                    pointer.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { rebound in
+                        proc_pid_rusage(pid, RUSAGE_INFO_CURRENT, rebound)
+                    }
+                }
+            } else {
+                usageResult = -1
+            }
+
+            let startSeconds = UInt64(bsdInfo.pbi_start_tvsec)
+            let startMicroseconds = UInt64(bsdInfo.pbi_start_tvusec)
+            let metadata: ProcessStaticMetadata
+            if let cached = metadataByPID[pid],
+               cached.startSeconds == startSeconds,
+               cached.startMicroseconds == startMicroseconds {
+                metadata = cached
+            } else {
+                var nameBuffer = Array(repeating: CChar(0), count: Int(MAXPATHLEN))
+                let named = proc_name(pid, &nameBuffer, UInt32(nameBuffer.count))
+                let displayName: String
+                if named > 0 {
+                    displayName = nameBuffer.withUnsafeBufferPointer { buffer in
+                        guard let baseAddress = buffer.baseAddress else { return "" }
+                        return String(cString: baseAddress)
+                    }
+                } else {
+                    displayName = withUnsafePointer(to: &bsdInfo.pbi_name) { pointer in
+                        pointer.withMemoryRebound(to: CChar.self, capacity: 32) { String(cString: $0) }
+                    }
+                }
+
+                var pathBuffer = Array(repeating: CChar(0), count: 4 * Int(MAXPATHLEN))
+                let pathResult = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
+                let path = pathResult > 0
+                    ? pathBuffer.withUnsafeBufferPointer { buffer in
+                        guard let baseAddress = buffer.baseAddress else { return "" }
+                        return String(cString: baseAddress)
+                    }
+                    : ""
+
+                var archInfo = proc_archinfo()
+                let archResult = proc_pidinfo(
+                    pid, PROC_PIDARCHINFO, 0, &archInfo, Int32(MemoryLayout<proc_archinfo>.size)
+                )
+                let processCPUType: cpu_type_t? = archResult == Int32(MemoryLayout<proc_archinfo>.size)
+                    ? archInfo.p_cputype
+                    : nil
+                let isApplication = path.hasSuffix(".app")
+                    || path.contains("/Applications/")
+                    || path.contains("/System/Applications/")
+                metadata = ProcessStaticMetadata(
+                    startSeconds: startSeconds,
+                    startMicroseconds: startMicroseconds,
+                    displayName: displayName,
+                    path: path,
+                    isApplication: isApplication,
+                    processCPUType: processCPUType
+                )
+                metadataByPID[pid] = metadata
+            }
+
+            return ProcessProbeSnapshot(
+                pid: pid,
+                displayName: metadata.displayName,
+                path: metadata.path,
+                residentSize: taskInfo.pti_resident_size,
+                totalCPUTime: taskInfo.pti_total_user + taskInfo.pti_total_system,
+                diskReadBytes: usageResult == 0 ? usage.ri_diskio_bytesread : 0,
+                diskWriteBytes: usageResult == 0 ? usage.ri_diskio_byteswritten : 0,
+                energyNanojoules: usageResult == 0 ? usage.ri_energy_nj : 0,
+                packageIdleWakeups: usageResult == 0 ? usage.ri_pkg_idle_wkups : 0,
+                interruptWakeups: usageResult == 0 ? usage.ri_interrupt_wkups : 0,
+                neuralFootprintBytes: usageResult == 0 ? usage.ri_neural_footprint : 0,
+                instructions: usageResult == 0 ? usage.ri_instructions : 0,
+                cycles: usageResult == 0 ? usage.ri_cycles : 0,
+                userPTime: usageResult == 0 ? usage.ri_user_ptime : 0,
+                processCPUType: metadata.processCPUType,
+                threadCount: Int(taskInfo.pti_threadnum),
+                openFiles: Int(bsdInfo.pbi_nfiles),
+                isApplication: metadata.isApplication,
+                uid: bsdInfo.pbi_uid,
+                bsdStatus: bsdInfo.pbi_status,
+                flags: bsdInfo.pbi_flags,
+                parentPID: Int32(bsdInfo.pbi_ppid),
+                startSeconds: startSeconds,
+                nice: bsdInfo.pbi_nice,
+                pageFaults: UInt64(max(0, taskInfo.pti_faults)),
+                physFootprintBytes: usageResult == 0 ? usage.ri_phys_footprint : 0
+            )
+        }
+    }
+
+    private static let processSnapshotSampler = ProcessSnapshotSampler()
+
+    static func collectProcessSnapshots(includeResourceUsage: Bool) -> [ProcessProbeSnapshot] {
+        processSnapshotSampler.snapshots(includeResourceUsage: includeResourceUsage)
+    }
+
+    private final class GPUProfilerCache: @unchecked Sendable {
+        private struct Snapshot {
+            let uptimeNanoseconds: UInt64
+            let items: [[String: Any]]
+        }
+
+        private let lock = NSLock()
+        private var snapshot: Snapshot?
+
+        func items(maxAge: TimeInterval = 60) -> [[String: Any]] {
+            let now = DispatchTime.now().uptimeNanoseconds
+            lock.lock()
+            if let snapshot,
+               Double(now &- snapshot.uptimeNanoseconds) / 1_000_000_000.0 < maxAge {
+                let items = snapshot.items
+                lock.unlock()
+                return items
+            }
+            let fallback = snapshot?.items ?? []
+            lock.unlock()
+
+            guard
+                let profilerData = try? Process.runAndCapture(
+                    "/usr/sbin/system_profiler",
+                    ["SPDisplaysDataType", "-json"],
+                    maxBytes: 2 * 1024 * 1024,
+                    timeout: 20
+                ),
+                let profilerJSON = try? JSONSerialization.jsonObject(with: profilerData) as? [String: Any],
+                let profilerItems = profilerJSON["SPDisplaysDataType"] as? [[String: Any]]
+            else {
+                return fallback
+            }
+
+            lock.lock()
+            snapshot = Snapshot(uptimeNanoseconds: now, items: profilerItems)
+            lock.unlock()
+            return profilerItems
+        }
+    }
+
+    private final class LaunchdPlistMetadataCache: @unchecked Sendable {
+        private struct Snapshot {
+            let uid: uid_t
+            let fingerprint: String
+            let metadata: [String: LaunchdPlistMetadataSnapshot]
+        }
+
+        private let lock = NSLock()
+        private var snapshot: Snapshot?
+
+        func metadata(
+            uid: uid_t,
+            directories: [String],
+            loader: () -> [String: LaunchdPlistMetadataSnapshot]
+        ) -> [String: LaunchdPlistMetadataSnapshot] {
+            let fingerprint = Self.fingerprint(for: directories)
+            lock.lock()
+            if let snapshot, snapshot.uid == uid, snapshot.fingerprint == fingerprint {
+                let metadata = snapshot.metadata
+                lock.unlock()
+                return metadata
+            }
+            lock.unlock()
+
+            let metadata = loader()
+            lock.lock()
+            snapshot = Snapshot(uid: uid, fingerprint: fingerprint, metadata: metadata)
+            lock.unlock()
+            return metadata
+        }
+
+        private static func fingerprint(for directories: [String]) -> String {
+            let fileManager = FileManager.default
+            var parts: [String] = []
+            for directory in directories {
+                guard let entries = try? fileManager.contentsOfDirectory(atPath: directory) else {
+                    parts.append("\(directory)|missing")
+                    continue
+                }
+                for entry in entries where entry.hasSuffix(".plist") {
+                    let path = (directory as NSString).appendingPathComponent(entry)
+                    let attributes = (try? fileManager.attributesOfItem(atPath: path)) ?? [:]
+                    let modified = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+                    let size = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
+                    parts.append("\(path)|\(modified)|\(size)")
+                }
+            }
+            return parts.sorted().joined(separator: "\n")
+        }
+    }
+
+    private static let gpuProfilerCache = GPUProfilerCache()
+    private static let launchdPlistMetadataCache = LaunchdPlistMetadataCache()
+
     struct StaticProbeSnapshot {
         let rootWholeDiskID: String?
         let hardwarePortMap: [String: String]
@@ -4584,12 +4902,6 @@ private enum MonitorProbe {
         }
 
         var result: [Int32: UInt64] = [:]
-        let apps = NSWorkspace.shared.runningApplications
-        let pidsByName = apps.reduce(into: [String: [Int32]]()) { result, app in
-            guard let name = app.localizedName, !name.isEmpty else { return }
-            result[name, default: []].append(app.processIdentifier)
-        }
-
         let lines = text.components(separatedBy: .newlines).filter { !$0.isEmpty }
         guard let header = lines.first else { return result }
         let columns = header.split(separator: ",", omittingEmptySubsequences: false).map(String.init)
@@ -4611,8 +4923,6 @@ private enum MonitorProbe {
 
             if let dotIndex = processToken.lastIndex(of: "."),
                let pid = Int32(processToken[processToken.index(after: dotIndex)...]) {
-                result[pid] = total
-            } else if let pids = pidsByName[processToken], pids.count == 1, let pid = pids.first {
                 result[pid] = total
             }
         }
@@ -4863,7 +5173,11 @@ private enum MonitorProbe {
         guard cpuArchitecture != .intelLike else {
             return nil
         }
-        guard let data = try? Process.runAndCapture("/usr/sbin/ioreg", ["-l", "-w0"]) else {
+        guard let data = try? Process.runAndCapture(
+            "/usr/sbin/ioreg",
+            ["-r", "-d", "1", "-c", "H11ANE", "-l", "-w0"],
+            maxBytes: 1024 * 1024
+        ) else {
             return nil
         }
         let text = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
@@ -5121,11 +5435,14 @@ private enum MonitorProbe {
     }
 
     static func collectGPUStates(previous: [GPUState], language: AppLanguage, cpuArchitecture: CPUArchitecture) -> [GPUState] {
+        let profilerItems = gpuProfilerCache.items()
         guard
-            let profilerData = try? Process.runAndCapture("/usr/sbin/system_profiler", ["SPDisplaysDataType", "-json"]),
-            let profilerJSON = try? JSONSerialization.jsonObject(with: profilerData) as? [String: Any],
-            let profilerItems = profilerJSON["SPDisplaysDataType"] as? [[String: Any]],
-            let acceleratorData = try? Process.runAndCapture("/usr/sbin/ioreg", ["-r", "-d", "1", "-c", "IOAccelerator", "-a", "-l"]),
+            !profilerItems.isEmpty,
+            let acceleratorData = try? Process.runAndCapture(
+                "/usr/sbin/ioreg",
+                ["-r", "-d", "1", "-c", "IOAccelerator", "-a", "-l"],
+                maxBytes: 4 * 1024 * 1024
+            ),
             let acceleratorArray = try? PropertyListSerialization.propertyList(from: acceleratorData, options: [], format: nil) as? [[String: Any]]
         else {
             return previous
@@ -5316,7 +5633,7 @@ private enum MonitorProbe {
                     status: enabled ? "Enabled" : "Disabled",
                     startupImpact: impact
                 )
-                if rows.contains(where: { $0.id == row.id || $0.name == row.name }) { continue }
+                if rows.contains(where: { $0.id == row.id }) { continue }
                 rows.append(row)
             }
         }
@@ -5523,6 +5840,15 @@ private enum MonitorProbe {
             ("~/Library/LaunchAgents" as NSString).expandingTildeInPath
         ]
 
+        return launchdPlistMetadataCache.metadata(uid: uid, directories: directories) {
+            loadLaunchdPlistMetadata(uid: uid, directories: directories)
+        }
+    }
+
+    private static func loadLaunchdPlistMetadata(
+        uid: uid_t,
+        directories: [String]
+    ) -> [String: LaunchdPlistMetadataSnapshot] {
         let fileManager = FileManager.default
         var result: [String: LaunchdPlistMetadataSnapshot] = [:]
 
@@ -5685,17 +6011,16 @@ private enum MonitorProbe {
     }
 
     static func listPIDs() -> [Int32] {
-        let bufferSize = proc_listallpids(nil, 0)
-        guard bufferSize > 0 else { return [] }
-        let count = bufferSize / Int32(MemoryLayout<pid_t>.size)
-        var buffer = Array(repeating: pid_t(0), count: Int(count))
-        let bytes = proc_listallpids(&buffer, Int32(buffer.count * MemoryLayout<pid_t>.size))
-        guard bytes > 0 else { return [] }
-        return buffer.filter { $0 > 0 }
+        let estimatedCount = proc_listallpids(nil, 0)
+        guard estimatedCount > 0 else { return [] }
+        var buffer = Array(repeating: pid_t(0), count: Int(estimatedCount) + 64)
+        let listedCount = proc_listallpids(&buffer, Int32(buffer.count * MemoryLayout<pid_t>.size))
+        guard listedCount > 0 else { return [] }
+        return Array(buffer.prefix(Int(listedCount))).filter { $0 > 0 }
     }
 
     static func extractFirstMatch(in text: String, pattern: String) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        guard let regex = RegexCache.shared.expression(for: pattern) else { return nil }
         let range = NSRange(text.startIndex..., in: text)
         guard let match = regex.firstMatch(in: text, range: range),
               let captureRange = Range(match.range(at: 1), in: text)
@@ -5711,15 +6036,7 @@ private enum MonitorProbe {
     }
 
     static func shifted(_ values: [Double], adding value: Double) -> [Double] {
-        var history = values
-        if history.isEmpty {
-            history = Array(repeating: 0, count: 60)
-        }
-        history.append(value)
-        if history.count > 60 {
-            history.removeFirst(history.count - 60)
-        }
-        return history
+        fixedHistoryShift(values, adding: value)
     }
 
     static func metalLabel(from raw: String) -> String {

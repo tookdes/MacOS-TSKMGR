@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Darwin
 
 enum PageInset {
     static let horizontal: CGFloat = 24
@@ -131,6 +132,7 @@ struct RootWindowView: View {
                 monitor.language = language
                 monitor.temperatureUnit = temperatureUnit
                 updateDiskRefreshPolicy()
+                updateMonitorPresentation()
                 monitor.start()
                 normalizeKeyboardFocusArea()
                 updateWindowTrafficLights()
@@ -212,6 +214,7 @@ struct RootWindowView: View {
                 }
                 exitPerformanceSummaryIfNeeded()
                 updateDiskRefreshPolicy()
+                updateMonitorPresentation()
                 normalizeKeyboardFocusArea()
                 syncFinderBarCommandState()
                 updateFinderBarForCompactMode()
@@ -227,6 +230,7 @@ struct RootWindowView: View {
             .onChange(of: selectedTab) { _, _ in
                 exitPerformanceSummaryIfNeeded()
                 updateDiskRefreshPolicy()
+                updateMonitorPresentation()
                 loadSelectedDiskDetailsIfNeeded()
                 normalizeKeyboardFocusArea()
                 reconcileSelectionForCurrentTab()
@@ -234,6 +238,7 @@ struct RootWindowView: View {
                 resizeWindowIfNeeded(animated: true)
             }
             .onChange(of: selectedPerf) { _, _ in
+                updateMonitorPresentation()
                 loadSelectedDiskDetailsIfNeeded()
             }
             .onChange(of: language) { _, newValue in
@@ -1137,6 +1142,10 @@ struct RootWindowView: View {
         monitor.setDiskRefreshEnabled(shouldRefreshDisksForCurrentPresentation)
     }
 
+    private func updateMonitorPresentation() {
+        monitor.setPresentation(tab: selectedTab, compactMode: compactMode, performanceSelection: selectedPerf)
+    }
+
     private func loadSelectedDiskDetailsIfNeeded() {
         guard shouldRefreshDisksForCurrentPresentation else { return }
         guard case .disk(let diskID) = selectedPerf else { return }
@@ -1957,6 +1966,12 @@ struct RootWindowView: View {
 
     private func endSelectedTask() {
         guard let pid = selectedProcessPID else { return }
+        guard validateProcessIdentity(pid: pid, expectedStartSeconds: selectedProcessStartSeconds) else {
+            taskActionErrorMessage = language.text("进程已退出或 PID 已被复用。", "The process exited or its PID was reused.")
+            selectedProcessPID = nil
+            selectedProcessStartSeconds = nil
+            return
+        }
         let result = TaskTerminator.terminate(pid: pid)
         switch result {
         case .success:
@@ -1978,12 +1993,19 @@ struct RootWindowView: View {
 
     private func endTask(pid: Int32) {
         selectedProcessPID = pid
+        selectedProcessStartSeconds = monitor.startSeconds(for: pid)
         endSelectedTask()
     }
 
     private func endProcessTree(pid: Int32) {
-        let children = monitor.descendantAndHelperPIDs(of: pid)
-        for child in children {
+        let expectedParentStart = monitor.startSeconds(for: pid)
+        guard validateProcessIdentity(pid: pid, expectedStartSeconds: expectedParentStart) else {
+            taskActionErrorMessage = language.text("进程已退出或 PID 已被复用。", "The process exited or its PID was reused.")
+            return
+        }
+        let children = monitor.descendantAndHelperPIDs(of: pid).map { ($0, monitor.startSeconds(for: $0)) }
+        for (child, expectedStart) in children {
+            guard validateProcessIdentity(pid: child, expectedStartSeconds: expectedStart) else { continue }
             _ = TaskTerminator.terminate(pid: child)
         }
         endTask(pid: pid)
@@ -1991,6 +2013,11 @@ struct RootWindowView: View {
 
     private func forceQuit(pid: Int32) {
         selectedProcessPID = pid
+        selectedProcessStartSeconds = monitor.startSeconds(for: pid)
+        guard validateProcessIdentity(pid: pid, expectedStartSeconds: selectedProcessStartSeconds) else {
+            taskActionErrorMessage = language.text("进程已退出或 PID 已被复用。", "The process exited or its PID was reused.")
+            return
+        }
         switch TaskForceQuit.kill(pid: pid) {
         case .success:
             selectedProcessPID = nil
@@ -2051,6 +2078,13 @@ struct RootWindowView: View {
                 selectedProcessStartSeconds = nil
             }
         }
+    }
+
+    private func validateProcessIdentity(pid: Int32, expectedStartSeconds: UInt64?) -> Bool {
+        guard pid > 1 else { return false }
+        guard let actualStartSeconds = monitor.currentStartSeconds(for: pid) else { return false }
+        guard let expectedStartSeconds else { return true }
+        return actualStartSeconds == expectedStartSeconds
     }
 
     private func expandAllProcessRows() {
@@ -2131,36 +2165,59 @@ struct RootWindowView: View {
     }
 
     private func startService(_ row: ServiceRowData) {
-        let target = serviceTarget(for: row)
-        guard !target.isEmpty else { return }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        process.arguments = ["enable", target]
-        try? process.run()
-        process.waitUntilExit()
-        monitor.refreshServicesNow()
+        runServiceLaunchctl(row, commands: [["enable", serviceTarget(for: row)], ["kickstart", serviceTarget(for: row)]])
     }
 
     private func stopService(_ row: ServiceRowData) {
         let target = serviceTarget(for: row)
-        guard !target.isEmpty else { return }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        process.arguments = ["disable", target]
-        try? process.run()
-        process.waitUntilExit()
-        monitor.refreshServicesNow()
+        runServiceLaunchctl(row, commands: [["disable", target], ["kill", "SIGTERM", target]])
     }
 
     private func restartService(_ row: ServiceRowData) {
+        runServiceLaunchctl(row, commands: [["kickstart", "-k", serviceTarget(for: row)]])
+    }
+
+    private func runServiceLaunchctl(_ row: ServiceRowData, commands: [[String]]) {
         let target = serviceTarget(for: row)
         guard !target.isEmpty else { return }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        process.arguments = ["kickstart", "-k", target]
-        try? process.run()
-        process.waitUntilExit()
-        monitor.refreshServicesNow()
+        let requiresAdmin = row.group == "system"
+        Task {
+            let result = await Task.detached(priority: .userInitiated) {
+                if requiresAdmin {
+                    return SafePrivilegedActions.runLaunchctlSequenceWithAdministratorPrivileges(commands)
+                }
+                for arguments in commands {
+                    let commandResult: TaskRunResult
+                    do {
+                        let process = Process()
+                        process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+                        process.arguments = arguments
+                        process.standardInput = FileHandle.nullDevice
+                        process.standardOutput = FileHandle.nullDevice
+                        let errorPipe = Pipe()
+                        process.standardError = errorPipe
+                        try process.run()
+                        let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
+                        process.waitUntilExit()
+                        if process.terminationStatus == 0 {
+                            commandResult = .success
+                        } else {
+                            let message = String(data: errorData, encoding: .utf8)?
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                            commandResult = .failure(message?.isEmpty == false ? message! : "launchctl failed.")
+                        }
+                    } catch {
+                        return TaskRunResult.failure(error.localizedDescription)
+                    }
+                    if case .failure = commandResult { return commandResult }
+                }
+                return TaskRunResult.success
+            }.value
+            if case .failure(let message) = result {
+                taskActionErrorMessage = message
+            }
+            monitor.refreshServicesNow()
+        }
     }
 
     private func serviceTarget(for row: ServiceRowData) -> String {
@@ -2169,8 +2226,30 @@ struct RootWindowView: View {
 
     private func restartProcess(_ row: ProcessRowData) {
         guard !row.path.isEmpty else { return }
-        let url = URL(fileURLWithPath: row.path)
-        _ = NSWorkspace.shared.open(url)
+        let expectedStart = row.startSeconds > 0 ? row.startSeconds : monitor.startSeconds(for: row.pid)
+        guard validateProcessIdentity(pid: row.pid, expectedStartSeconds: expectedStart) else {
+            taskActionErrorMessage = language.text("进程已退出或 PID 已被复用。", "The process exited or its PID was reused.")
+            return
+        }
+        guard let appURL = applicationBundleURL(fromExecutablePath: row.path) else {
+            taskActionErrorMessage = language.text("无法定位应用程序包。", "Unable to locate the application bundle.")
+            return
+        }
+        switch TaskTerminator.terminate(pid: row.pid) {
+        case .failure(let message):
+            taskActionErrorMessage = message
+        case .success:
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                _ = NSWorkspace.shared.open(appURL)
+            }
+        }
+    }
+
+    private func applicationBundleURL(fromExecutablePath path: String) -> URL? {
+        let lower = path.lowercased()
+        guard let range = lower.range(of: ".app") else { return nil }
+        let end = lower.distance(from: lower.startIndex, to: range.upperBound)
+        return URL(fileURLWithPath: String(path.prefix(end)), isDirectory: true)
     }
 
     private func revealInFinder(_ path: String) {
@@ -2221,11 +2300,21 @@ struct RootWindowView: View {
     }
 
     private func setProcessPriority(pid: Int32, preset: ProcessPriorityPreset) {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/renice")
-        process.arguments = ["-n", "\(preset.niceValue)", "-p", "\(pid)"]
-        try? process.run()
-        process.waitUntilExit()
+        let expectedStart = monitor.startSeconds(for: pid)
+        guard validateProcessIdentity(pid: pid, expectedStartSeconds: expectedStart) else {
+            taskActionErrorMessage = language.text("进程已退出或 PID 已被复用。", "The process exited or its PID was reused.")
+            return
+        }
+        errno = 0
+        if Darwin.setpriority(PRIO_PROCESS, id_t(pid), preset.niceValue) != 0 {
+            let code = errno
+            if code == EPERM || code == EACCES {
+                taskActionErrorMessage = language.text("权限不足，无法提高此进程的优先级。", "Permission denied while changing process priority.")
+            } else {
+                taskActionErrorMessage = String(cString: strerror(code))
+            }
+            return
+        }
         monitor.refreshNow()
     }
 
@@ -2771,7 +2860,7 @@ struct CompactApplicationsView: View {
                 LazyVStack(spacing: 0) {
                     ForEach(rows) { row in
                         HStack(spacing: 10) {
-                            ProcessIconView(icon: row.icon)
+                            ProcessIconView(icon: row.icon, path: row.path)
                             Text(row.name)
                                 .font(.system(size: 14))
                                 .lineLimit(1)
@@ -3338,10 +3427,14 @@ struct NetworkDetailsView: View {
             .trailingDivider(AppTheme.separator(colorScheme))
     }
 
-    private func formattedInteger(_ value: UInt64) -> String {
+    private static let integerFormatter: NumberFormatter = {
         let formatter = NumberFormatter()
         formatter.numberStyle = .decimal
-        return formatter.string(from: NSNumber(value: value)) ?? "\(value)"
+        return formatter
+    }()
+
+    private func formattedInteger(_ value: UInt64) -> String {
+        Self.integerFormatter.string(from: NSNumber(value: value)) ?? "\(value)"
     }
 
     private func formattedPercent(_ value: Double) -> String {
@@ -3360,12 +3453,12 @@ struct NetworkDetailsView: View {
     }
 }
 
-enum TaskRunResult {
+enum TaskRunResult: Sendable {
     case success
     case failure(String)
 }
 
-enum TaskTerminateResult {
+enum TaskTerminateResult: Sendable {
     case success
     case failure(String)
 }
@@ -3427,13 +3520,12 @@ enum TaskRunner {
         }
 
         let process = Process()
-        let outputPipe = Pipe()
         let errorPipe = Pipe()
 
         process.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        process.arguments = ["-lc", input]
+        process.arguments = ["-c", input]
         process.standardInput = FileHandle.nullDevice
-        process.standardOutput = outputPipe
+        process.standardOutput = FileHandle.nullDevice
         process.standardError = errorPipe
 
         do {
@@ -3442,9 +3534,8 @@ enum TaskRunner {
             return .failure("Unable to start task: \(error.localizedDescription)")
         }
 
-        process.waitUntilExit()
-
         let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
         let errorText = String(data: errorData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
         if process.terminationStatus == 0 {

@@ -35,6 +35,7 @@ struct ServicesPageView: View {
     @State private var sortKey: ServicesSortKey = .name
     @State private var ascending = true
     @State private var selectedServiceID: String?
+    @State private var sortedRowsCache: [ServiceRowData] = []
 
     var body: some View {
         GeometryReader { proxy in
@@ -54,7 +55,7 @@ struct ServicesPageView: View {
 
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(Array(sortedRows.enumerated()), id: \.element.id) { index, row in
+                        ForEach(Array(sortedRowsCache.enumerated()), id: \.element.id) { index, row in
                             HStack(spacing: 0) {
                                 nameRowCell(row, width: widths.name)
                                 rowCell(row.pid.map(String.init) ?? "", width: widths.pid)
@@ -84,15 +85,23 @@ struct ServicesPageView: View {
             .onAppear {
                 monitor.refreshServicesNow()
                 syncSelectionFromPID()
+                updateSortedRows()
             }
+            .onChange(of: serviceRowsSignature) { _, _ in updateSortedRows() }
+            .onChange(of: sortKey) { _, _ in updateSortedRows() }
+            .onChange(of: ascending) { _, _ in updateSortedRows() }
             .onChange(of: selectedPID) { _, _ in
                 syncSelectionFromPID()
             }
         }
     }
 
-    private var sortedRows: [ServiceRowData] {
-        monitor.serviceRows.sorted { lhs, rhs in
+    private var serviceRowsSignature: [String] {
+        monitor.serviceRows.map { "\($0.id)|\($0.pid ?? -1)|\($0.status)|\($0.name)|\($0.group)" }
+    }
+
+    private func updateSortedRows() {
+        sortedRowsCache = monitor.serviceRows.sorted { lhs, rhs in
             let ordered: Bool?
             switch sortKey {
             case .name:

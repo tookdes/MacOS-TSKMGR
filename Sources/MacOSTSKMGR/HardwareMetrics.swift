@@ -296,9 +296,10 @@ enum AppleSiliconDVFS {
 
 final class SoCPowerIOReportSampler: @unchecked Sendable {
     private let subscription: UnsafeRawPointer
+    private let sampleLock = NSLock()
     private let channels: CFMutableDictionary
     private var previousSample: CFDictionary?
-    private var previousSampleDate = Date()
+    private var previousSampleUptimeNanoseconds = DispatchTime.now().uptimeNanoseconds
     private let isA18: Bool
     private let smc: SMCReader?
 
@@ -319,11 +320,11 @@ final class SoCPowerIOReportSampler: @unchecked Sendable {
         var subscribed: Unmanaged<CFMutableDictionary>?
         guard let sub = createSubscription(nil, mutable, &subscribed, 0, nil) else { return nil }
         subscription = sub
-        channels = mutable
+        channels = subscribed?.takeRetainedValue() ?? mutable
         isA18 = SensorCatalog.detectGeneration() == .a18
         smc = isA18 ? SMCReader() : nil
-        previousSample = createSamples(sub, mutable, nil)?.takeRetainedValue()
-        previousSampleDate = Date()
+        previousSample = createSamples(sub, channels, nil)?.takeRetainedValue()
+        previousSampleUptimeNanoseconds = DispatchTime.now().uptimeNanoseconds
     }
 
     deinit {
@@ -331,20 +332,23 @@ final class SoCPowerIOReportSampler: @unchecked Sendable {
     }
 
     func sample() -> SoCPowerSample {
+        sampleLock.lock()
+        defer { sampleLock.unlock() }
         guard let createSamples = IOReportRuntime.createSamples,
               let createDelta = IOReportRuntime.createSamplesDelta,
               let channelGetGroup = IOReportRuntime.channelGetGroup,
               let channelGetSubGroup = IOReportRuntime.channelGetSubGroup,
               let channelGetChannelName = IOReportRuntime.channelGetChannelName,
+              let channelGetUnitLabel = IOReportRuntime.channelGetUnitLabel,
               let simpleGet = IOReportRuntime.simpleGetIntegerValue,
               let current = createSamples(subscription, channels, nil)?.takeRetainedValue()
         else { return SoCPowerSample() }
 
-        let now = Date()
-        let seconds = max(now.timeIntervalSince(previousSampleDate), 0.05)
+        let nowUptime = DispatchTime.now().uptimeNanoseconds
+        let seconds = max(Double(nowUptime &- previousSampleUptimeNanoseconds) / 1_000_000_000.0, 0.05)
         defer {
             previousSample = current
-            previousSampleDate = now
+            previousSampleUptimeNanoseconds = nowUptime
         }
         guard let previous = previousSample,
               let delta = createDelta(previous, current, nil)?.takeRetainedValue(),
@@ -362,8 +366,9 @@ final class SoCPowerIOReportSampler: @unchecked Sendable {
             }
             let group = channelGetGroup(cf)?.takeUnretainedValue() as String? ?? ""
             let name = channelGetChannelName(cf)?.takeUnretainedValue() as String? ?? ""
-            let milliJoules = Double(simpleGet(cf, 0))
-            let watts = (milliJoules / seconds) / 1000.0
+            let unit = channelGetUnitLabel(cf)?.takeUnretainedValue() as String? ?? "mJ"
+            let rawEnergy = max(simpleGet(cf, 0), 0)
+            let watts = Self.energyJoules(rawValue: rawEnergy, unit: unit) / seconds
 
             if group == "Energy Model" {
                 if name == "CPU Energy" {
@@ -393,20 +398,31 @@ final class SoCPowerIOReportSampler: @unchecked Sendable {
             }
         }
 
-        if !sawEnergyModelANE {
-            result.aneWatts = pmpA
-            result.gpuWatts = pmpG
-            result.dramWatts = pmpD
-            result.eCPUWatts = pmpE
-            result.pCPUWatts = pmpP
-            if result.cpuWatts == 0 { result.cpuWatts = pmpE + pmpP }
-        }
+        if !sawEnergyModelANE, result.aneWatts == 0 { result.aneWatts = pmpA }
+        if result.gpuWatts == 0 { result.gpuWatts = pmpG }
+        if result.dramWatts == 0 { result.dramWatts = pmpD }
+        if result.eCPUWatts == 0 { result.eCPUWatts = pmpE }
+        if result.pCPUWatts == 0 { result.pCPUWatts = pmpP }
+        if result.cpuWatts == 0 { result.cpuWatts = pmpE + pmpP }
 
         if isA18 {
             if let pstr = smc?.readNumericValue(for: "PSTR") { result.measuredSocWatts = pstr }
             if let cpu = smc?.readNumericValue(for: "PZC0") { result.cpuWatts = cpu }
         }
         return result
+    }
+
+    private static func energyJoules(rawValue: Int64, unit: String) -> Double {
+        let normalized = unit.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let value = Double(max(rawValue, 0))
+        switch normalized {
+        case "j", "joule", "joules": return value
+        case "mj": return value / 1_000.0
+        case "uj", "µj", "μj": return value / 1_000_000.0
+        case "nj": return value / 1_000_000_000.0
+        case "pj": return value / 1_000_000_000_000.0
+        default: return value / 1_000.0
+        }
     }
 }
 
@@ -415,11 +431,12 @@ final class SoCPowerIOReportSampler: @unchecked Sendable {
 final class BandwidthIOReportSampler: @unchecked Sendable {
     private enum Mode { case a18Simple, amcStatsSimple, pmpHistogram }
 
+    private let sampleLock = NSLock()
     private let mode: Mode
     private let subscription: UnsafeRawPointer
     private let channels: CFMutableDictionary
     private var previousSample: CFDictionary?
-    private var previousSampleDate = Date()
+    private var previousSampleUptimeNanoseconds = DispatchTime.now().uptimeNanoseconds
 
     init?() {
         guard IOReportRuntime.isAvailable,
@@ -454,7 +471,7 @@ final class BandwidthIOReportSampler: @unchecked Sendable {
         }
 
         previousSample = createSamples(subscription, channels, nil)?.takeRetainedValue()
-        previousSampleDate = Date()
+        previousSampleUptimeNanoseconds = DispatchTime.now().uptimeNanoseconds
     }
 
     private static func subscribe(
@@ -463,7 +480,7 @@ final class BandwidthIOReportSampler: @unchecked Sendable {
     ) -> (UnsafeRawPointer, CFMutableDictionary)? {
         var subscribed: Unmanaged<CFMutableDictionary>?
         guard let sub = createSubscription(nil, channels, &subscribed, 0, nil) else { return nil }
-        return (sub, channels)
+        return (sub, subscribed?.takeRetainedValue() ?? channels)
     }
 
     deinit {
@@ -471,16 +488,18 @@ final class BandwidthIOReportSampler: @unchecked Sendable {
     }
 
     func sample() -> BandwidthSample {
+        sampleLock.lock()
+        defer { sampleLock.unlock() }
         guard let createSamples = IOReportRuntime.createSamples,
               let createDelta = IOReportRuntime.createSamplesDelta,
               let current = createSamples(subscription, channels, nil)?.takeRetainedValue()
         else { return BandwidthSample() }
 
-        let now = Date()
-        let seconds = max(now.timeIntervalSince(previousSampleDate), 0.05)
+        let nowUptime = DispatchTime.now().uptimeNanoseconds
+        let seconds = max(Double(nowUptime &- previousSampleUptimeNanoseconds) / 1_000_000_000.0, 0.05)
         defer {
             previousSample = current
-            previousSampleDate = now
+            previousSampleUptimeNanoseconds = nowUptime
         }
         guard let previous = previousSample,
               let delta = createDelta(previous, current, nil)?.takeRetainedValue()
@@ -542,7 +561,7 @@ final class BandwidthIOReportSampler: @unchecked Sendable {
             guard subgroup == "DRAM BW" else { continue }
             let name = (channelGetChannelName(cf)?.takeUnretainedValue() as String? ?? "").uppercased()
             guard name.hasSuffix(" RD") || name.hasSuffix(" WR") else { continue }
-            totalBytes += Double(simpleGet(cf, 0))
+            totalBytes += Double(max(simpleGet(cf, 0), 0))
         }
         var result = BandwidthSample()
         result.measuredTotalGBs = (totalBytes / seconds) / 1_000_000_000.0
@@ -564,7 +583,7 @@ final class BandwidthIOReportSampler: @unchecked Sendable {
             let name = (channelGetChannelName(cf)?.takeUnretainedValue() as String? ?? "").uppercased()
             guard hasReadWriteToken(name), name.contains("DCS") else { continue }
             let requestor = stripReadWriteSuffix(name)
-            let gbs = (Double(simpleGet(cf, 0)) / seconds) / 1_000_000_000.0
+            let gbs = (Double(max(simpleGet(cf, 0), 0)) / seconds) / 1_000_000_000.0
             switch classify(requestor: requestor) {
             case .total: total += gbs
             case .cpu: cpu += gbs
@@ -658,6 +677,7 @@ final class BandwidthIOReportSampler: @unchecked Sendable {
 
 final class CPUComplexFreqSampler: @unchecked Sendable {
     private let subscription: UnsafeRawPointer
+    private let sampleLock = NSLock()
     private let channels: CFMutableDictionary
     private var previousSample: CFDictionary?
     private let eFreqs: [Double]
@@ -675,10 +695,10 @@ final class CPUComplexFreqSampler: @unchecked Sendable {
         var subscribed: Unmanaged<CFMutableDictionary>?
         guard let sub = createSubscription(nil, mutable, &subscribed, 0, nil) else { return nil }
         subscription = sub
-        channels = mutable
+        channels = subscribed?.takeRetainedValue() ?? mutable
         eFreqs = AppleSiliconDVFS.freqsMHz(key: "voltage-states1-sram")
         pFreqs = AppleSiliconDVFS.freqsMHz(key: "voltage-states5-sram")
-        previousSample = createSamples(sub, mutable, nil)?.takeRetainedValue()
+        previousSample = createSamples(sub, channels, nil)?.takeRetainedValue()
     }
 
     deinit {
@@ -686,6 +706,8 @@ final class CPUComplexFreqSampler: @unchecked Sendable {
     }
 
     func sample() -> LiveCPUClockSample {
+        sampleLock.lock()
+        defer { sampleLock.unlock() }
         guard let createSamples = IOReportRuntime.createSamples,
               let createDelta = IOReportRuntime.createSamplesDelta,
               let channelGetSubGroup = IOReportRuntime.channelGetSubGroup,
@@ -712,9 +734,9 @@ final class CPUComplexFreqSampler: @unchecked Sendable {
             }
             let subgroup = channelGetSubGroup(cf)?.takeUnretainedValue() as String? ?? ""
             guard subgroup == "CPU Complex Performance States" else { continue }
-            let name = channelGetChannelName(cf)?.takeUnretainedValue() as String? ?? ""
-            let isE = (name == "ECPU")
-            let isP = (name == "PCPU" || name == "PCPU1")
+            let name = (channelGetChannelName(cf)?.takeUnretainedValue() as String? ?? "").uppercased()
+            let isE = name == "ECPU" || name.hasPrefix("ECPU")
+            let isP = name == "PCPU" || name.hasPrefix("PCPU")
             guard isE || isP else { continue }
             let freqs = isE ? eFreqs : pFreqs
             let count = stateGetCount(cf)
@@ -745,6 +767,7 @@ final class CPUComplexFreqSampler: @unchecked Sendable {
 
 final class GPUIOReportSampler: @unchecked Sendable {
     private let subscription: UnsafeRawPointer
+    private let sampleLock = NSLock()
     private let channels: CFMutableDictionary
     private var previousSample: CFDictionary?
     private let gpuFreqs: [Double]
@@ -770,9 +793,9 @@ final class GPUIOReportSampler: @unchecked Sendable {
         var subscribed: Unmanaged<CFMutableDictionary>?
         guard let subscription = createSubscription(nil, channels, &subscribed, 0, nil) else { return nil }
         self.subscription = subscription
-        self.channels = channels
+        self.channels = subscribed?.takeRetainedValue() ?? channels
         self.gpuFreqs = AppleSiliconDVFS.freqsMHz(key: "voltage-states9")
-        self.previousSample = createSamples(subscription, channels, nil)?.takeRetainedValue()
+        self.previousSample = createSamples(subscription, self.channels, nil)?.takeRetainedValue()
     }
 
     deinit {
@@ -784,6 +807,8 @@ final class GPUIOReportSampler: @unchecked Sendable {
     }
 
     func sample() -> LiveGPUSample {
+        sampleLock.lock()
+        defer { sampleLock.unlock() }
         guard let createSamples = IOReportRuntime.createSamples,
               let createDelta = IOReportRuntime.createSamplesDelta,
               let stateGetCount = IOReportRuntime.stateGetCount,

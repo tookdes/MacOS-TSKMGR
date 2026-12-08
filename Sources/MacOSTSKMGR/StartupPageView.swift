@@ -1,4 +1,5 @@
 import SwiftUI
+import Darwin
 
 private enum StartupColumnLayout {
     static let insetLeading: CGFloat = 8
@@ -27,6 +28,8 @@ struct StartupPageView: View {
     @State private var sortKey: StartupSortKey = .name
     @State private var ascending = true
     @State private var selectedRowID: String?
+    @State private var sortedRowsCache: [StartupItemRowData] = []
+    @State private var actionErrorMessage = ""
 
     var body: some View {
         GeometryReader { proxy in
@@ -53,8 +56,8 @@ struct StartupPageView: View {
                 .bottomDivider(AppTheme.strongSeparator(colorScheme))
 
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
-                        ForEach(Array(sortedRows.enumerated()), id: \.element.id) { index, row in
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(sortedRowsCache.enumerated()), id: \.element.id) { index, row in
                             HStack(spacing: 0) {
                                 nameRowCell(row, width: widths.name)
                                 rowCell(language.localizeDirectoryLabel(row.publisher), width: widths.publisher, align: .leading)
@@ -96,11 +99,32 @@ struct StartupPageView: View {
             .padding(.top, 18)
             .padding(.leading, StartupColumnLayout.insetLeading)
             .padding(.trailing, StartupColumnLayout.insetTrailing)
+            .onAppear(perform: updateSortedRows)
+            .onChange(of: startupRowsSignature) { _, _ in updateSortedRows() }
+            .onChange(of: sortKey) { _, _ in updateSortedRows() }
+            .onChange(of: ascending) { _, _ in updateSortedRows() }
+        }
+        .alert(
+            language.text("启动项操作失败", "Startup item action failed"),
+            isPresented: Binding(
+                get: { !actionErrorMessage.isEmpty },
+                set: { if !$0 { actionErrorMessage = "" } }
+            )
+        ) {
+            Button(language.text("确定", "OK"), role: .cancel) {
+                actionErrorMessage = ""
+            }
+        } message: {
+            Text(actionErrorMessage)
         }
     }
 
-    private var sortedRows: [StartupItemRowData] {
-        monitor.startupRows.sorted { lhs, rhs in
+    private var startupRowsSignature: [String] {
+        monitor.startupRows.map { "\($0.id)|\($0.name)|\($0.status)|\($0.publisher)|\($0.startupImpact)" }
+    }
+
+    private func updateSortedRows() {
+        sortedRowsCache = monitor.startupRows.sorted { lhs, rhs in
             let ordered: Bool?
             switch sortKey {
             case .name:
@@ -220,12 +244,25 @@ struct StartupPageView: View {
         let group = startupGroup(for: path)
         let enable = isDisabled(row)
 
-        if group == "system" {
-            toggleSystemStartupItem(path: path, label: label, enable: enable)
-        } else {
-            toggleUserStartupItem(path: path, label: label, enable: enable)
+        Task {
+            let succeeded = await Task.detached(priority: .userInitiated) {
+                if group == "system" {
+                    return SafePrivilegedActions.toggleSystemLaunchDaemon(path: path, label: label, enable: enable)
+                }
+                if SafePrivilegedActions.isTrustedGlobalLaunchAgentPlist(path) {
+                    return SafePrivilegedActions.toggleGlobalLaunchAgent(path: path, label: label, enable: enable)
+                }
+                return Self.toggleUserStartupItem(path: path, label: label, enable: enable)
+            }.value
+            if succeeded {
+                monitor.refreshNow()
+            } else {
+                actionErrorMessage = language.text(
+                    "无法修改该启动项。请确认管理员授权并重试。",
+                    "Unable to modify this startup item. Authorize administrator access and try again."
+                )
+            }
         }
-        monitor.refreshNow()
     }
 
     private func startupLabel(forPlistAt path: String) -> String? {
@@ -242,28 +279,40 @@ struct StartupPageView: View {
         return "gui/\(getuid())"
     }
 
-    private func toggleUserStartupItem(path: String, label: String, enable: Bool) {
+    private nonisolated static func toggleUserStartupItem(path: String, label: String, enable: Bool) -> Bool {
+        let userAgents = ("~/Library/LaunchAgents" as NSString).expandingTildeInPath + "/"
+        guard path.hasPrefix(userAgents) else { return false }
         let domain = "gui/\(getuid())/\(label)"
         let command = enable ? ["enable", domain] : ["disable", domain]
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
         process.arguments = command
-        try? process.run()
-        process.waitUntilExit()
-        setDisabledFlagInPlist(path: path, disabled: !enable)
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+            process.waitUntilExit()
+        } catch {
+            return false
+        }
+        guard process.terminationStatus == 0 else { return false }
+        return setDisabledFlagInPlist(path: path, disabled: !enable)
     }
 
-    private func toggleSystemStartupItem(path: String, label: String, enable: Bool) {
-        _ = SafePrivilegedActions.toggleSystemLaunchDaemon(path: path, label: label, enable: enable)
-    }
-
-    private func setDisabledFlagInPlist(path: String, disabled: Bool) {
+    private nonisolated static func setDisabledFlagInPlist(path: String, disabled: Bool) -> Bool {
         guard let data = FileManager.default.contents(atPath: path),
               var plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any]
-        else { return }
+        else { return false }
         plist["Disabled"] = disabled
-        if let updated = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0) {
-            try? updated.write(to: URL(fileURLWithPath: path))
+        guard let updated = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0) else {
+            return false
+        }
+        do {
+            try updated.write(to: URL(fileURLWithPath: path), options: .atomic)
+            return true
+        } catch {
+            return false
         }
     }
 
