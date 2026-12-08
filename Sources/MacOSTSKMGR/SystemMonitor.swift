@@ -4631,6 +4631,30 @@ private extension Array {
     }
 }
 
+private final class ProcessCaptureState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+    private var exceededLimit = false
+
+    func append(_ chunk: Data, maxBytes: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !exceededLimit else { return false }
+        if data.count + chunk.count > maxBytes {
+            exceededLimit = true
+            return false
+        }
+        data.append(chunk)
+        return true
+    }
+
+    func snapshot() -> (data: Data, exceededLimit: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (data, exceededLimit)
+    }
+}
+
 extension Process {
     static func runAndCapture(
         _ launchPath: String,
@@ -4640,10 +4664,8 @@ extension Process {
     ) throws -> Data {
         let process = Process()
         let pipe = Pipe()
-        let lock = NSLock()
+        let state = ProcessCaptureState()
         let finished = DispatchSemaphore(value: 0)
-        var output = Data()
-        var exceededLimit = false
 
         process.executableURL = URL(fileURLWithPath: launchPath)
         process.arguments = arguments
@@ -4654,15 +4676,7 @@ extension Process {
         pipe.fileHandleForReading.readabilityHandler = { handle in
             let chunk = handle.availableData
             guard !chunk.isEmpty else { return }
-            lock.lock()
-            if output.count + chunk.count > maxBytes {
-                exceededLimit = true
-            } else {
-                output.append(chunk)
-            }
-            let shouldTerminate = exceededLimit
-            lock.unlock()
-            if shouldTerminate, process.isRunning {
+            if !state.append(chunk, maxBytes: maxBytes), process.isRunning {
                 process.terminate()
             }
         }
@@ -4679,25 +4693,26 @@ extension Process {
             if process.isRunning { process.terminate() }
             _ = finished.wait(timeout: .now() + 1)
             pipe.fileHandleForReading.readabilityHandler = nil
-            throw NSError(domain: "MacOSTSKMGR.Process", code: 1, userInfo: [NSLocalizedDescriptionKey: "Process timed out."])
+            throw NSError(
+                domain: "MacOSTSKMGR.Process",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Process timed out."]
+            )
         }
 
         process.waitUntilExit()
         pipe.fileHandleForReading.readabilityHandler = nil
         let trailing = pipe.fileHandleForReading.readDataToEndOfFile()
-        lock.lock()
-        if output.count + trailing.count <= maxBytes {
-            output.append(trailing)
-        } else {
-            exceededLimit = true
+        _ = state.append(trailing, maxBytes: maxBytes)
+        let snapshot = state.snapshot()
+        if snapshot.exceededLimit {
+            throw NSError(
+                domain: "MacOSTSKMGR.Process",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "Process output exceeded the configured limit."]
+            )
         }
-        let result = output
-        let tooLarge = exceededLimit
-        lock.unlock()
-        if tooLarge {
-            throw NSError(domain: "MacOSTSKMGR.Process", code: 2, userInfo: [NSLocalizedDescriptionKey: "Process output exceeded the configured limit."])
-        }
-        return result
+        return snapshot.data
     }
 }
 
