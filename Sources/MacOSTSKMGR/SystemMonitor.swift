@@ -674,6 +674,7 @@ final class SystemMonitor: ObservableObject {
     private var servicesProbeTask: Task<Void, Never>?
     private var processSnapshotProbeTask: Task<Void, Never>?
     private var latestProcessProbeSnapshots: [MonitorProbe.ProcessProbeSnapshot] = []
+    private var latestProcessProbeSnapshotsIncludeResourceUsage = false
     private var lastProcessNetworkProbeDate: Date = .distantPast
     private var lastProcessNetworkSampleUptimeNanoseconds: UInt64 = 0
     private var processNetworkSampleInterval: TimeInterval = 1
@@ -909,7 +910,7 @@ final class SystemMonitor: ObservableObject {
         }
         refreshNetworks(interval: interval)
         if shouldRefreshNPUState {
-            refreshNPUs(ifNeededAt: now)
+            refreshNPUs(ifNeededAt: now, includeUsage: shouldSampleNPUUsage)
         }
         if shouldRefreshGPUState {
             refreshGPUs(ifNeededAt: now)
@@ -967,6 +968,11 @@ final class SystemMonitor: ObservableObject {
 
     private var shouldRefreshGPUState: Bool {
         if gpus.isEmpty { return true }
+        return shouldSampleGPUUsage
+    }
+
+    private var shouldSampleGPUUsage: Bool {
+        if isCompactPresentation { return true }
         guard activeTab == .performance else { return false }
         if case .gpu = activePerformanceSelection { return true }
         return false
@@ -975,6 +981,12 @@ final class SystemMonitor: ObservableObject {
     private var shouldRefreshNPUState: Bool {
         guard cpuArchitecture != .intelLike else { return false }
         if aneInfoCache == nil || npus.isEmpty { return true }
+        return shouldSampleNPUUsage
+    }
+
+    private var shouldSampleNPUUsage: Bool {
+        guard cpuArchitecture != .intelLike else { return false }
+        if isCompactPresentation { return true }
         guard activeTab == .performance else { return false }
         if case .npu = activePerformanceSelection { return true }
         return false
@@ -1126,12 +1138,20 @@ final class SystemMonitor: ObservableObject {
     private func scheduleProcessSnapshotProbe(includeResourceUsage: Bool) {
         guard !isStopping else { return }
         guard processSnapshotProbeTask == nil else { return }
+        guard latestProcessProbeSnapshots.isEmpty
+            || latestProcessProbeSnapshotsIncludeResourceUsage == includeResourceUsage
+            || includeResourceUsage
+        else {
+            return
+        }
+
         processSnapshotProbeTask = Task.detached(priority: .userInitiated) {
             let snapshots = MonitorProbe.collectProcessSnapshots(includeResourceUsage: includeResourceUsage)
             await MainActor.run {
                 self.processSnapshotProbeTask = nil
                 guard !self.isStopping else { return }
                 self.latestProcessProbeSnapshots = snapshots
+                self.latestProcessProbeSnapshotsIncludeResourceUsage = includeResourceUsage
             }
         }
     }
@@ -1219,7 +1239,7 @@ final class SystemMonitor: ObservableObject {
         }
     }
 
-    private func scheduleNPURefresh(ifNeededAt now: Date, force: Bool = false) {
+    private func scheduleNPURefresh(ifNeededAt now: Date, force: Bool = false, includeUsage: Bool = true) {
         guard !isStopping else { return }
         guard cpuArchitecture != .intelLike else {
             npus = []
@@ -1235,7 +1255,17 @@ final class SystemMonitor: ObservableObject {
                     self.npuInfoProbeTask = nil
                     guard !self.isStopping else { return }
                     self.aneInfoCache = info
+                    if let info, self.npus.isEmpty {
+                        self.npus = [Self.placeholderNPUState(from: info)]
+                    }
                 }
+            }
+            return
+        }
+
+        guard includeUsage else {
+            if let aneInfo = aneInfoCache, npus.isEmpty {
+                npus = [Self.placeholderNPUState(from: aneInfo)]
             }
             return
         }
@@ -1270,6 +1300,33 @@ final class SystemMonitor: ObservableObject {
                 self.npus = nextNPU.map { [$0] } ?? []
             }
         }
+    }
+
+    private static func placeholderNPUState(from info: ANEDeviceInfo) -> NPUState {
+        NPUState(
+            id: "ane",
+            title: "NPU",
+            subtitle: info.modelName,
+            activeTimePercent: 0,
+            memoryUsedBytes: 0,
+            memoryCapacityBytes: info.capacityBytes,
+            powerWatts: 0,
+            dataReadBytesPerSecond: 0,
+            dataWriteBytesPerSecond: 0,
+            dataMovementBytesPerSecond: 0,
+            historyActiveTime: Array(repeating: 0, count: 60),
+            historyPower: Array(repeating: 0, count: 60),
+            historyDataMovement: Array(repeating: 0, count: 60),
+            peakNeuralFootprintBytes: 0,
+            peakPowerWatts: 0,
+            peakDataMovementBytesPerSecond: 0,
+            architecture: info.architecture,
+            firmwareLoaded: info.firmwareLoaded,
+            currentPowerState: info.currentPowerState,
+            maxPowerState: info.maxPowerState,
+            activeClientCount: info.activeClientCount,
+            coreCount: info.coreCount
+        )
     }
 
     private func scheduleStartupRefresh(ifNeededAt now: Date, force: Bool = false) {
@@ -1547,6 +1604,7 @@ final class SystemMonitor: ObservableObject {
         let includeResourceUsage = shouldSampleProcessResourceUsage
         scheduleProcessSnapshotProbe(includeResourceUsage: includeResourceUsage)
         let probeSnapshots = latestProcessProbeSnapshots
+        let hasResourceUsage = latestProcessProbeSnapshotsIncludeResourceUsage
         let logicalCores = max(cpu.logicalCores, 1)
         var rowsByPID: [Int32: ProcessRowData] = [:]
         rowsByPID.reserveCapacity(probeSnapshots.count)
@@ -1609,35 +1667,44 @@ final class SystemMonitor: ObservableObject {
             }
             newCPUCache[pid] = totalCPU
 
-            let currentDisk: (read: UInt64, write: UInt64) = (info.diskReadBytes, info.diskWriteBytes)
-            let previousDisk = previousProcessRUsage[pid] ?? currentDisk
-            let readDelta = currentDisk.read >= previousDisk.read ? currentDisk.read - previousDisk.read : 0
-            let writeDelta = currentDisk.write >= previousDisk.write ? currentDisk.write - previousDisk.write : 0
-            let diskPerSecond = UInt64(Double(readDelta + writeDelta) / interval)
-            let diskReadPerSecond = UInt64(Double(readDelta) / interval)
-            let diskWritePerSecond = UInt64(Double(writeDelta) / interval)
-            newRUsageCache[pid] = currentDisk
+            var diskPerSecond: UInt64 = 0
+            var diskReadPerSecond: UInt64 = 0
+            var diskWritePerSecond: UInt64 = 0
+            var powerUsageWatts = 0.0
+            var totalWakeupsPerSecond = 0.0
+            var powerTrendWatts = processPowerTrendWatts[pid] ?? 0
 
-            let energyNanojoules = info.energyNanojoules
-            let previousEnergy = previousProcessEnergyNanojoules[pid] ?? energyNanojoules
-            let energyDelta = energyNanojoules >= previousEnergy ? energyNanojoules - previousEnergy : 0
-            let powerUsageWatts = Double(energyDelta) / 1_000_000_000.0 / interval
-            newEnergyCache[pid] = energyNanojoules
+            if hasResourceUsage {
+                let currentDisk: (read: UInt64, write: UInt64) = (info.diskReadBytes, info.diskWriteBytes)
+                let previousDisk = previousProcessRUsage[pid] ?? currentDisk
+                let readDelta = currentDisk.read >= previousDisk.read ? currentDisk.read - previousDisk.read : 0
+                let writeDelta = currentDisk.write >= previousDisk.write ? currentDisk.write - previousDisk.write : 0
+                diskPerSecond = UInt64(Double(readDelta + writeDelta) / interval)
+                diskReadPerSecond = UInt64(Double(readDelta) / interval)
+                diskWritePerSecond = UInt64(Double(writeDelta) / interval)
+                newRUsageCache[pid] = currentDisk
 
-            let packageWakeups = info.packageIdleWakeups
-            let previousPackageWakeups = previousProcessPackageIdleWakeups[pid] ?? packageWakeups
-            let packageWakeupDelta = packageWakeups >= previousPackageWakeups ? packageWakeups - previousPackageWakeups : 0
-            newPackageWakeupCache[pid] = packageWakeups
+                let energyNanojoules = info.energyNanojoules
+                let previousEnergy = previousProcessEnergyNanojoules[pid] ?? energyNanojoules
+                let energyDelta = energyNanojoules >= previousEnergy ? energyNanojoules - previousEnergy : 0
+                powerUsageWatts = Double(energyDelta) / 1_000_000_000.0 / interval
+                newEnergyCache[pid] = energyNanojoules
 
-            let interruptWakeups = info.interruptWakeups
-            let previousInterruptWakeups = previousProcessInterruptWakeups[pid] ?? interruptWakeups
-            let interruptWakeupDelta = interruptWakeups >= previousInterruptWakeups ? interruptWakeups - previousInterruptWakeups : 0
-            newInterruptWakeupCache[pid] = interruptWakeups
+                let packageWakeups = info.packageIdleWakeups
+                let previousPackageWakeups = previousProcessPackageIdleWakeups[pid] ?? packageWakeups
+                let packageWakeupDelta = packageWakeups >= previousPackageWakeups ? packageWakeups - previousPackageWakeups : 0
+                newPackageWakeupCache[pid] = packageWakeups
 
-            let totalWakeupsPerSecond = Double(packageWakeupDelta + interruptWakeupDelta) / interval
-            let previousTrend = processPowerTrendWatts[pid] ?? powerUsageWatts
-            let powerTrendWatts = previousTrend * 0.74 + powerUsageWatts * 0.26
-            nextPowerTrendWatts[pid] = powerTrendWatts
+                let interruptWakeups = info.interruptWakeups
+                let previousInterruptWakeups = previousProcessInterruptWakeups[pid] ?? interruptWakeups
+                let interruptWakeupDelta = interruptWakeups >= previousInterruptWakeups ? interruptWakeups - previousInterruptWakeups : 0
+                newInterruptWakeupCache[pid] = interruptWakeups
+
+                totalWakeupsPerSecond = Double(packageWakeupDelta + interruptWakeupDelta) / interval
+                let previousTrend = processPowerTrendWatts[pid] ?? powerUsageWatts
+                powerTrendWatts = previousTrend * 0.74 + powerUsageWatts * 0.26
+                nextPowerTrendWatts[pid] = powerTrendWatts
+            }
 
             let totalNetworkBytes = processNetworkTotals[pid] ?? 0
             let previousNetworkBytes = previousProcessNetworkTotals[pid] ?? totalNetworkBytes
@@ -1683,11 +1750,13 @@ final class SystemMonitor: ObservableObject {
         }
 
         previousProcessCPUTime = newCPUCache
-        previousProcessRUsage = newRUsageCache
-        previousProcessEnergyNanojoules = newEnergyCache
-        previousProcessPackageIdleWakeups = newPackageWakeupCache
-        previousProcessInterruptWakeups = newInterruptWakeupCache
-        processPowerTrendWatts = nextPowerTrendWatts
+        if hasResourceUsage {
+            previousProcessRUsage = newRUsageCache
+            previousProcessEnergyNanojoules = newEnergyCache
+            previousProcessPackageIdleWakeups = newPackageWakeupCache
+            previousProcessInterruptWakeups = newInterruptWakeupCache
+            processPowerTrendWatts = nextPowerTrendWatts
+        }
         previousProcessNetworkTotals = newNetworkCache
 
         var namedRows = rowsByPID
