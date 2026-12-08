@@ -19,7 +19,8 @@ let package = Package(
                 "ane_probe.swift",
                 "cpu_frequency_tier_reference.swift",
                 "package_swift_runtime_app.sh",
-                "set_version.sh"
+                "set_version.sh",
+                "Tests"
             ],
             sources: ["thermal_probe.swift"]
         ),
@@ -31,9 +32,14 @@ let package = Package(
                 "ane_probe.swift",
                 "package_swift_runtime_app.sh",
                 "set_version.sh",
-                "thermal_probe.swift"
+                "thermal_probe.swift",
+                "Tests"
             ],
             sources: ["cpu_frequency_tier_reference.swift"]
+        ),
+        .testTarget(
+            name: "CPUFrequencyTierReferenceTests",
+            dependencies: ["CPUFrequencyTierReference"]
         )
     ]
 )
