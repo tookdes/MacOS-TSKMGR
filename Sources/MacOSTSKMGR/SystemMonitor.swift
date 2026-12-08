@@ -4407,30 +4407,6 @@ private final class ProcessCaptureState: @unchecked Sendable {
         defer { lock.unlock() }
         guard !exceededLimit else { return false }
         if data.count + chunk.count > maxBytes {
-            exceededLimit = true
-            return false
-        }
-        data.append(chunk)
-        return true
-    }
-
-    func snapshot() -> (data: Data, exceededLimit: Bool) {
-        lock.lock()
-        defer { lock.unlock() }
-        return (data, exceededLimit)
-    }
-}
-
-private final class ProcessCaptureState: @unchecked Sendable {
-    private let lock = NSLock()
-    private var data = Data()
-    private var exceededLimit = false
-
-    func append(_ chunk: Data, maxBytes: Int) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !exceededLimit else { return false }
-        if data.count + chunk.count > maxBytes {
             let remaining = max(0, maxBytes - data.count)
             if remaining > 0 {
                 data.append(chunk.prefix(remaining))
