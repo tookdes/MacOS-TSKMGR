@@ -607,7 +607,7 @@ final class SystemMonitor: ObservableObject {
     @Published var refreshSpeed: RefreshSpeedOption = .normal
     @Published private(set) var isTemporarilyPaused = false
 
-    private var timer: Timer?
+    private nonisolated(unsafe) var timer: Timer?
     private var previousTotalCPUTime: UInt64 = 0
     private var previousIdleCPUTime: UInt64 = 0
     private var previousCPUUserTicks: UInt32 = 0
@@ -675,6 +675,11 @@ final class SystemMonitor: ObservableObject {
     private var processSnapshotProbeTask: Task<Void, Never>?
     private var latestProcessProbeSnapshots: [MonitorProbe.ProcessProbeSnapshot] = []
     private var latestProcessProbeSnapshotsIncludeResourceUsage = false
+    private var latestProcessProbeGeneration: UInt64 = 0
+    private var processedProcessProbeGeneration: UInt64 = 0
+    private var lastProcessProbeSampleUptimeNanoseconds: UInt64 = 0
+    private var processProbeSampleInterval: TimeInterval = 1
+    private var cachedProcessRefreshResult: ProcessRefreshResult?
     private var lastProcessNetworkProbeDate: Date = .distantPast
     private var lastProcessNetworkSampleUptimeNanoseconds: UInt64 = 0
     private var processNetworkSampleInterval: TimeInterval = 1
@@ -1141,11 +1146,20 @@ final class SystemMonitor: ObservableObject {
 
         processSnapshotProbeTask = Task.detached(priority: .userInitiated) {
             let snapshots = MonitorProbe.collectProcessSnapshots(includeResourceUsage: includeResourceUsage)
+            let sampleUptime = DispatchTime.now().uptimeNanoseconds
             await MainActor.run {
                 self.processSnapshotProbeTask = nil
                 guard !self.isStopping else { return }
+                if self.lastProcessProbeSampleUptimeNanoseconds > 0 {
+                    self.processProbeSampleInterval = max(
+                        Double(sampleUptime &- self.lastProcessProbeSampleUptimeNanoseconds) / 1_000_000_000.0,
+                        0.2
+                    )
+                }
+                self.lastProcessProbeSampleUptimeNanoseconds = sampleUptime
                 self.latestProcessProbeSnapshots = snapshots
                 self.latestProcessProbeSnapshotsIncludeResourceUsage = includeResourceUsage
+                self.latestProcessProbeGeneration &+= 1
             }
         }
     }
@@ -1601,6 +1615,13 @@ final class SystemMonitor: ObservableObject {
     private func refreshProcesses(interval: TimeInterval, frontApps: [NSRunningApplication]) -> ProcessRefreshResult {
         let includeResourceUsage = shouldSampleProcessResourceUsage
         scheduleProcessSnapshotProbe(includeResourceUsage: includeResourceUsage)
+        if latestProcessProbeGeneration == processedProcessProbeGeneration,
+           let cached = cachedProcessRefreshResult,
+           !latestProcessProbeSnapshots.isEmpty {
+            return cached
+        }
+        processedProcessProbeGeneration = latestProcessProbeGeneration
+        let sampleInterval = lastProcessProbeSampleUptimeNanoseconds > 0 ? processProbeSampleInterval : interval
         let probeSnapshots = latestProcessProbeSnapshots
         let hasResourceUsage = latestProcessProbeSnapshotsIncludeResourceUsage
         let logicalCores = max(cpu.logicalCores, 1)
@@ -1659,7 +1680,7 @@ final class SystemMonitor: ObservableObject {
             let previousCPU = previousProcessCPUTime[pid] ?? totalCPU
             let cpuDelta = totalCPU >= previousCPU ? totalCPU - previousCPU : 0
             let cpuDeltaNanoseconds = machTicksToNanoseconds(cpuDelta)
-            var cpuPercent = min(max((Double(cpuDeltaNanoseconds) / (interval * 1_000_000_000.0)) / Double(logicalCores) * 100, 0), 999)
+            var cpuPercent = min(max((Double(cpuDeltaNanoseconds) / (sampleInterval * 1_000_000_000.0)) / Double(logicalCores) * 100, 0), 999)
             if cpuPercent > 0 && cpuPercent < 0.1 {
                 cpuPercent = 0.1
             }
@@ -1677,15 +1698,15 @@ final class SystemMonitor: ObservableObject {
                 let previousDisk = previousProcessRUsage[pid] ?? currentDisk
                 let readDelta = currentDisk.read >= previousDisk.read ? currentDisk.read - previousDisk.read : 0
                 let writeDelta = currentDisk.write >= previousDisk.write ? currentDisk.write - previousDisk.write : 0
-                diskPerSecond = UInt64(Double(readDelta + writeDelta) / interval)
-                diskReadPerSecond = UInt64(Double(readDelta) / interval)
-                diskWritePerSecond = UInt64(Double(writeDelta) / interval)
+                diskPerSecond = UInt64(Double(readDelta + writeDelta) / sampleInterval)
+                diskReadPerSecond = UInt64(Double(readDelta) / sampleInterval)
+                diskWritePerSecond = UInt64(Double(writeDelta) / sampleInterval)
                 newRUsageCache[pid] = currentDisk
 
                 let energyNanojoules = info.energyNanojoules
                 let previousEnergy = previousProcessEnergyNanojoules[pid] ?? energyNanojoules
                 let energyDelta = energyNanojoules >= previousEnergy ? energyNanojoules - previousEnergy : 0
-                powerUsageWatts = Double(energyDelta) / 1_000_000_000.0 / interval
+                powerUsageWatts = Double(energyDelta) / 1_000_000_000.0 / sampleInterval
                 newEnergyCache[pid] = energyNanojoules
 
                 let packageWakeups = info.packageIdleWakeups
@@ -1698,7 +1719,7 @@ final class SystemMonitor: ObservableObject {
                 let interruptWakeupDelta = interruptWakeups >= previousInterruptWakeups ? interruptWakeups - previousInterruptWakeups : 0
                 newInterruptWakeupCache[pid] = interruptWakeups
 
-                totalWakeupsPerSecond = Double(packageWakeupDelta + interruptWakeupDelta) / interval
+                totalWakeupsPerSecond = Double(packageWakeupDelta + interruptWakeupDelta) / sampleInterval
                 let previousTrend = processPowerTrendWatts[pid] ?? powerUsageWatts
                 powerTrendWatts = previousTrend * 0.74 + powerUsageWatts * 0.26
                 nextPowerTrendWatts[pid] = powerTrendWatts
@@ -1847,13 +1868,15 @@ final class SystemMonitor: ObservableObject {
             } ?? [])
         }
 
-        return ProcessRefreshResult(
+        let result = ProcessRefreshResult(
             rowsByPID: namedRows,
             snapshotsByPID: snapshotsByPID,
             processCount: snapshotsByPID.count,
             threadCount: totalThreadCount,
             openFilesCount: totalOpenFilesCount
         )
+        cachedProcessRefreshResult = result
+        return result
     }
 
     private func refreshAppHistory(frontApps: [NSRunningApplication]) {
@@ -2575,8 +2598,8 @@ final class SystemMonitor: ObservableObject {
         )
     }
 
-    private func refreshNPUs(ifNeededAt now: Date) {
-        scheduleNPURefresh(ifNeededAt: now, force: true)
+    private func refreshNPUs(ifNeededAt now: Date, includeUsage: Bool = true) {
+        scheduleNPURefresh(ifNeededAt: now, force: true, includeUsage: includeUsage)
     }
 
     private func cpuGridHistories() -> [[Double]] {

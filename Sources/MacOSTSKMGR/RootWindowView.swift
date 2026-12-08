@@ -2170,7 +2170,11 @@ struct RootWindowView: View {
 
     private func stopService(_ row: ServiceRowData) {
         let target = serviceTarget(for: row)
-        runServiceLaunchctl(row, commands: [["disable", target], ["kill", "SIGTERM", target]])
+        var commands: [[String]] = [["disable", target]]
+        if row.pid != nil {
+            commands.append(["kill", "SIGTERM", target])
+        }
+        runServiceLaunchctl(row, commands: commands)
     }
 
     private func restartService(_ row: ServiceRowData) {
@@ -2246,10 +2250,14 @@ struct RootWindowView: View {
     }
 
     private func applicationBundleURL(fromExecutablePath path: String) -> URL? {
-        let lower = path.lowercased()
-        guard let range = lower.range(of: ".app") else { return nil }
-        let end = lower.distance(from: lower.startIndex, to: range.upperBound)
-        return URL(fileURLWithPath: String(path.prefix(end)), isDirectory: true)
+        if let range = path.range(of: ".app/", options: .caseInsensitive) {
+            let bundleEnd = path.index(before: range.upperBound)
+            return URL(fileURLWithPath: String(path[..<bundleEnd]), isDirectory: true)
+        }
+        if path.lowercased().hasSuffix(".app") {
+            return URL(fileURLWithPath: path, isDirectory: true)
+        }
+        return nil
     }
 
     private func revealInFinder(_ path: String) {
