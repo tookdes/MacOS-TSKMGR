@@ -126,6 +126,23 @@ enum SafePrivilegedActions {
         return result.succeeded ? .success : .failure(privilegeFailureMessage(result.errorText))
     }
 
+    static func runLaunchctlSequenceWithAdministratorPrivileges(_ commands: [[String]]) -> TaskRunResult {
+        guard !commands.isEmpty, commands.allSatisfy({ !$0.isEmpty }) else {
+            return .failure("Invalid launchctl request.")
+        }
+        let command = commands.map { arguments in
+            (["/bin/launchctl"] + arguments)
+                .map(shellQuoted)
+                .joined(separator: " ")
+        }
+        .joined(separator: " && ")
+        return runCommandWithAdministratorPrivileges(command)
+    }
+
+    private static func shellQuoted(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
     static func runCommandWithAdministratorPrivileges(_ command: String) -> TaskRunResult {
         let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
