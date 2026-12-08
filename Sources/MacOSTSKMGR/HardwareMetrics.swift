@@ -296,6 +296,7 @@ enum AppleSiliconDVFS {
 
 final class SoCPowerIOReportSampler: @unchecked Sendable {
     private let subscription: UnsafeRawPointer
+    private let sampleLock = NSLock()
     private let channels: CFMutableDictionary
     private var previousSample: CFDictionary?
     private var previousSampleUptimeNanoseconds = DispatchTime.now().uptimeNanoseconds
@@ -331,6 +332,8 @@ final class SoCPowerIOReportSampler: @unchecked Sendable {
     }
 
     func sample() -> SoCPowerSample {
+        sampleLock.lock()
+        defer { sampleLock.unlock() }
         guard let createSamples = IOReportRuntime.createSamples,
               let createDelta = IOReportRuntime.createSamplesDelta,
               let channelGetGroup = IOReportRuntime.channelGetGroup,
@@ -428,6 +431,7 @@ final class SoCPowerIOReportSampler: @unchecked Sendable {
 final class BandwidthIOReportSampler: @unchecked Sendable {
     private enum Mode { case a18Simple, amcStatsSimple, pmpHistogram }
 
+    private let sampleLock = NSLock()
     private let mode: Mode
     private let subscription: UnsafeRawPointer
     private let channels: CFMutableDictionary
@@ -484,6 +488,8 @@ final class BandwidthIOReportSampler: @unchecked Sendable {
     }
 
     func sample() -> BandwidthSample {
+        sampleLock.lock()
+        defer { sampleLock.unlock() }
         guard let createSamples = IOReportRuntime.createSamples,
               let createDelta = IOReportRuntime.createSamplesDelta,
               let current = createSamples(subscription, channels, nil)?.takeRetainedValue()
@@ -671,6 +677,7 @@ final class BandwidthIOReportSampler: @unchecked Sendable {
 
 final class CPUComplexFreqSampler: @unchecked Sendable {
     private let subscription: UnsafeRawPointer
+    private let sampleLock = NSLock()
     private let channels: CFMutableDictionary
     private var previousSample: CFDictionary?
     private let eFreqs: [Double]
@@ -699,6 +706,8 @@ final class CPUComplexFreqSampler: @unchecked Sendable {
     }
 
     func sample() -> LiveCPUClockSample {
+        sampleLock.lock()
+        defer { sampleLock.unlock() }
         guard let createSamples = IOReportRuntime.createSamples,
               let createDelta = IOReportRuntime.createSamplesDelta,
               let channelGetSubGroup = IOReportRuntime.channelGetSubGroup,
@@ -758,6 +767,7 @@ final class CPUComplexFreqSampler: @unchecked Sendable {
 
 final class GPUIOReportSampler: @unchecked Sendable {
     private let subscription: UnsafeRawPointer
+    private let sampleLock = NSLock()
     private let channels: CFMutableDictionary
     private var previousSample: CFDictionary?
     private let gpuFreqs: [Double]
@@ -797,6 +807,8 @@ final class GPUIOReportSampler: @unchecked Sendable {
     }
 
     func sample() -> LiveGPUSample {
+        sampleLock.lock()
+        defer { sampleLock.unlock() }
         guard let createSamples = IOReportRuntime.createSamples,
               let createDelta = IOReportRuntime.createSamplesDelta,
               let stateGetCount = IOReportRuntime.stateGetCount,
