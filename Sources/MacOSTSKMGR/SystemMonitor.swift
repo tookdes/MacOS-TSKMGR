@@ -709,7 +709,6 @@ final class SystemMonitor: ObservableObject {
         iconCache.countLimit = 512
         bootstrapStaticInfo()
         rootWholeDiskID = MonitorProbe.rootWholeDiskIdentifierFromMountedRoot()
-        configureANEIOReportIfNeeded()
         configureGPUIOReportIfNeeded()
         configureHardwareIOReportIfNeeded()
     }
@@ -1245,6 +1244,7 @@ final class SystemMonitor: ObservableObject {
         let minimumInterval = max(refreshSpeed.interval ?? 1.0, 0.5)
         guard force || npus.isEmpty || now.timeIntervalSince(lastNPUUsageProbeDate) >= minimumInterval else { return }
 
+        configureANEIOReportIfNeeded()
         let aneInfo = aneInfoCache
         let previousNPU = npus.first
         let totalMemory = memory.totalBytes
@@ -2948,36 +2948,7 @@ extension SystemMonitor {
     }
 
     func aneDeviceInfo() -> ANEDeviceInfo? {
-        guard cpuArchitecture != .intelLike else {
-            return nil
-        }
-        guard let data = try? Process.runAndCapture("/usr/sbin/ioreg", ["-l", "-w0"]) else {
-            return nil
-        }
-        let text = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
-        guard text.localizedCaseInsensitiveContains("ANE") else { return nil }
-
-        let npuCount = text.localizedCaseInsensitiveContains("ANEDevicePropertyNumANEs") ? 1 : 1
-        let coreCount = 16
-        let modelName = "Apple Neural Engine"
-        let architecture = extractFirstMatch(in: text, pattern: #"ANEDevicePropertyTypeANEArchitectureTypeStr"="([^"]+)""#) ?? "h16g"
-        let firmwareLoaded = text.localizedCaseInsensitiveContains(#""FirmwareLoaded" = Yes"#) || text.localizedCaseInsensitiveContains(#""FirmwareLoaded" = true"#)
-        let aneBlock = extractFirstMatch(in: text, pattern: #"(?s)\+\-o H11ANE .*?\{(.*?)\n\s*\}"#) ?? text
-        let currentPowerState = Int(extractFirstMatch(in: aneBlock, pattern: #""CurrentPowerState"=([0-9]+)"#) ?? "0") ?? 0
-        let maxPowerState = Int(extractFirstMatch(in: aneBlock, pattern: #""MaxPowerState"=([0-9]+)"#) ?? "1") ?? 1
-        let activeClientCount = max(text.components(separatedBy: "IOUserClientCreator").count - 1, 0)
-        let capacityBytes = sysctlInt("hw.memsize").map { max($0, 1_073_741_824) } ?? 1_073_741_824
-        return ANEDeviceInfo(
-            modelName: modelName,
-            npuCount: npuCount,
-            coreCount: coreCount,
-            capacityBytes: capacityBytes,
-            architecture: architecture,
-            firmwareLoaded: firmwareLoaded,
-            currentPowerState: currentPowerState,
-            maxPowerState: maxPowerState,
-            activeClientCount: activeClientCount
-        )
+        MonitorProbe.collectANEDeviceInfo(cpuArchitecture: cpuArchitecture)
     }
 
     func currentNeuralUsageTotals() -> NeuralUsageTotals {
@@ -5427,7 +5398,11 @@ private enum MonitorProbe {
         guard cpuArchitecture != .intelLike else {
             return nil
         }
-        guard let data = try? Process.runAndCapture("/usr/sbin/ioreg", ["-l", "-w0"]) else {
+        guard let data = try? Process.runAndCapture(
+            "/usr/sbin/ioreg",
+            ["-r", "-d", "1", "-c", "H11ANE", "-l", "-w0"],
+            maxBytes: 1024 * 1024
+        ) else {
             return nil
         }
         let text = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
