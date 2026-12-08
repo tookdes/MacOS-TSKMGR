@@ -131,6 +131,7 @@ struct RootWindowView: View {
                 monitor.language = language
                 monitor.temperatureUnit = temperatureUnit
                 updateDiskRefreshPolicy()
+                updateMonitorPresentation()
                 monitor.start()
                 normalizeKeyboardFocusArea()
                 updateWindowTrafficLights()
@@ -212,6 +213,7 @@ struct RootWindowView: View {
                 }
                 exitPerformanceSummaryIfNeeded()
                 updateDiskRefreshPolicy()
+                updateMonitorPresentation()
                 normalizeKeyboardFocusArea()
                 syncFinderBarCommandState()
                 updateFinderBarForCompactMode()
@@ -227,6 +229,7 @@ struct RootWindowView: View {
             .onChange(of: selectedTab) { _, _ in
                 exitPerformanceSummaryIfNeeded()
                 updateDiskRefreshPolicy()
+                updateMonitorPresentation()
                 loadSelectedDiskDetailsIfNeeded()
                 normalizeKeyboardFocusArea()
                 reconcileSelectionForCurrentTab()
@@ -234,6 +237,7 @@ struct RootWindowView: View {
                 resizeWindowIfNeeded(animated: true)
             }
             .onChange(of: selectedPerf) { _, _ in
+                updateMonitorPresentation()
                 loadSelectedDiskDetailsIfNeeded()
             }
             .onChange(of: language) { _, newValue in
@@ -1135,6 +1139,10 @@ struct RootWindowView: View {
 
     private func updateDiskRefreshPolicy() {
         monitor.setDiskRefreshEnabled(shouldRefreshDisksForCurrentPresentation)
+    }
+
+    private func updateMonitorPresentation() {
+        monitor.setPresentation(tab: selectedTab, compactMode: compactMode, performanceSelection: selectedPerf)
     }
 
     private func loadSelectedDiskDetailsIfNeeded() {
