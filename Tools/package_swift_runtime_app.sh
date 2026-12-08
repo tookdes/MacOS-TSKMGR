@@ -46,10 +46,6 @@ xcrun swift-stdlib-tool \
   --scan-executable "$APP_PATH/Contents/MacOS/$APP_NAME" \
   --destination "$APP_PATH/Contents/Frameworks"
 
-if compgen -G "$APP_PATH/Contents/Frameworks/libswift*.dylib" > /dev/null; then
-  cp "$APP_PATH"/Contents/Frameworks/libswift*.dylib "$APP_PATH/Contents/MacOS/"
-fi
-
 cat > "$APP_PATH/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -81,6 +77,8 @@ cat > "$APP_PATH/Contents/Info.plist" <<EOF
   <string>$MIN_MACOS</string>
   <key>LSHasLocalizedDisplayName</key>
   <true/>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>Task Manager uses Apple Events to inspect login items and open Finder or Terminal actions requested by the user.</string>
   <key>NSHighResolutionCapable</key>
   <true/>
 </dict>
@@ -93,6 +91,18 @@ cp "$ICON_PATH" "$APP_PATH/Contents/Resources/AppIcon.icns"
 if [ -n "$ASSETS_CAR_PATH" ] && [ -f "$ASSETS_CAR_PATH" ]; then
   cp "$ASSETS_CAR_PATH" "$APP_PATH/Contents/Resources/Assets.car"
 fi
+
+# install_name_tool mutates the Mach-O and invalidates the linker's ad-hoc
+# signature. Sign nested Swift runtime libraries first, then the executable,
+# then the outer bundle. Avoid --deep when signing.
+if compgen -G "$APP_PATH/Contents/Frameworks/*.dylib" > /dev/null; then
+  for dylib in "$APP_PATH"/Contents/Frameworks/*.dylib; do
+    /usr/bin/codesign --force --sign - "$dylib"
+  done
+fi
+/usr/bin/codesign --force --sign - "$APP_PATH/Contents/MacOS/$APP_NAME"
+/usr/bin/codesign --force --sign - "$APP_PATH"
+/usr/bin/codesign --verify --strict --deep "$APP_PATH"
 
 (
   cd "$OUTPUT_DIR"
