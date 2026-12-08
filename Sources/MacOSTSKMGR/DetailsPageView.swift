@@ -175,7 +175,7 @@ struct DetailsPageView: View {
 
     private func nameRowCell(_ row: DetailProcessRowData, width: CGFloat) -> some View {
         HStack(spacing: 8) {
-            ProcessIconView(icon: row.icon)
+            ProcessIconView(icon: row.icon, path: row.path)
             Text(row.name)
                 .font(.system(size: 13))
                 .lineLimit(1)
