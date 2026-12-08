@@ -308,8 +308,8 @@ enum ProcessInspector {
         guard written >= Int32(MemoryLayout<socket_info>.size) else { return nil }
 
         let socket = info.psi
-        switch socket.soi_kind {
-        case SOCKINFO_TCP:
+        switch Int(socket.soi_kind) {
+        case Int(SOCKINFO_TCP):
             let tcp = socket.soi_proto.pri_tcp
             guard let endpoints = decodeInternetSocket(tcp.tcpsi_ini) else { return nil }
             let state = tcpStateLabel(tcp.tcpsi_state)
@@ -318,14 +318,14 @@ enum ProcessInspector {
             }
             let suffix = state.isEmpty ? "" : " [\(state)]"
             return "\(endpoints.proto) \(endpoints.local):\(endpoints.localPort) → \(endpoints.remote):\(endpoints.remotePort)\(suffix)"
-        case SOCKINFO_IN:
+        case Int(SOCKINFO_IN):
             guard let endpoints = decodeInternetSocket(socket.soi_proto.pri_in) else { return nil }
             if endpoints.remotePort == 0 || isUnspecifiedAddress(endpoints.remote) {
                 return "\(endpoints.proto.replacingOccurrences(of: "TCP", with: "UDP")) \(endpoints.local):\(endpoints.localPort)"
             }
             let proto = endpoints.proto.replacingOccurrences(of: "TCP", with: "UDP")
             return "\(proto) \(endpoints.local):\(endpoints.localPort) → \(endpoints.remote):\(endpoints.remotePort)"
-        case SOCKINFO_UN:
+        case Int(SOCKINFO_UN):
             return "Unix socket"
         default:
             return "Socket kind \(socket.soi_kind)"
