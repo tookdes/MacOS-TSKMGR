@@ -1303,29 +1303,33 @@ final class SystemMonitor: ObservableObject {
     }
 
     private static func placeholderNPUState(from info: ANEDeviceInfo) -> NPUState {
-        NPUState(
-            id: "ane",
-            title: "NPU",
+        let emptyHistory = Array(repeating: 0.0, count: 60)
+        return NPUState(
+            id: "npu0",
+            title: "NPU 0",
             subtitle: info.modelName,
-            activeTimePercent: 0,
-            memoryUsedBytes: 0,
-            memoryCapacityBytes: info.capacityBytes,
-            powerWatts: 0,
-            dataReadBytesPerSecond: 0,
-            dataWriteBytesPerSecond: 0,
-            dataMovementBytesPerSecond: 0,
-            historyActiveTime: Array(repeating: 0, count: 60),
-            historyPower: Array(repeating: 0, count: 60),
-            historyDataMovement: Array(repeating: 0, count: 60),
-            peakNeuralFootprintBytes: 0,
-            peakPowerWatts: 0,
-            peakDataMovementBytesPerSecond: 0,
+            modelName: info.modelName,
+            npuCount: info.npuCount,
+            coreCount: info.coreCount,
             architecture: info.architecture,
             firmwareLoaded: info.firmwareLoaded,
             currentPowerState: info.currentPowerState,
             maxPowerState: info.maxPowerState,
             activeClientCount: info.activeClientCount,
-            coreCount: info.coreCount
+            activeTimePercent: 0,
+            powerWatts: 0,
+            peakPowerWatts: 0,
+            dataReadBytesPerSecond: 0,
+            dataWriteBytesPerSecond: 0,
+            dataMovementBytesPerSecond: 0,
+            peakDataMovementBytesPerSecond: 0,
+            neuralFootprintBytes: 0,
+            peakNeuralFootprintBytes: 0,
+            historyActiveTime: emptyHistory,
+            historyPowerWatts: emptyHistory,
+            historyDataMovementBytes: emptyHistory,
+            historyFootprint: emptyHistory,
+            historyMemoryPressure: emptyHistory
         )
     }
 
