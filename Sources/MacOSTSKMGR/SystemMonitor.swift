@@ -672,6 +672,9 @@ final class SystemMonitor: ObservableObject {
     private var npuUsageProbeTask: Task<Void, Never>?
     private var startupProbeTask: Task<Void, Never>?
     private var servicesProbeTask: Task<Void, Never>?
+    private var processSnapshotProbeTask: Task<Void, Never>?
+    private var latestProcessProbeSnapshots: [MonitorProbe.ProcessProbeSnapshot] = []
+    private var latestProcessProbeIncludesResourceUsage = false
     private var lastProcessNetworkProbeDate: Date = .distantPast
     private var lastProcessNetworkSampleUptimeNanoseconds: UInt64 = 0
     private var processNetworkSampleInterval: TimeInterval = 1
@@ -738,6 +741,7 @@ final class SystemMonitor: ObservableObject {
         npuUsageProbeTask?.cancel()
         startupProbeTask?.cancel()
         servicesProbeTask?.cancel()
+        processSnapshotProbeTask?.cancel()
     }
 
     private func configureANEIOReportIfNeeded() {
@@ -1122,6 +1126,21 @@ final class SystemMonitor: ObservableObject {
         npuUsageProbeTask?.cancel()
         startupProbeTask?.cancel()
         servicesProbeTask?.cancel()
+        processSnapshotProbeTask?.cancel()
+    }
+
+    private func scheduleProcessSnapshotProbe(includeResourceUsage: Bool) {
+        guard !isStopping else { return }
+        guard processSnapshotProbeTask == nil else { return }
+        processSnapshotProbeTask = Task.detached(priority: .userInitiated) {
+            let snapshots = MonitorProbe.collectProcessSnapshots(includeResourceUsage: includeResourceUsage)
+            await MainActor.run {
+                self.processSnapshotProbeTask = nil
+                guard !self.isStopping else { return }
+                self.latestProcessProbeSnapshots = snapshots
+                self.latestProcessProbeIncludesResourceUsage = includeResourceUsage
+            }
+        }
     }
 
     private func scheduleStaticProbeIfNeeded() {
@@ -1531,12 +1550,14 @@ final class SystemMonitor: ObservableObject {
     }
 
     private func refreshProcesses(interval: TimeInterval, frontApps: [NSRunningApplication]) -> ProcessRefreshResult {
-        let pids = listPIDs()
+        let includeResourceUsage = shouldSampleProcessResourceUsage
+        scheduleProcessSnapshotProbe(includeResourceUsage: includeResourceUsage)
+        let probeSnapshots = latestProcessProbeSnapshots
         let logicalCores = max(cpu.logicalCores, 1)
         var rowsByPID: [Int32: ProcessRowData] = [:]
-        rowsByPID.reserveCapacity(pids.count)
+        rowsByPID.reserveCapacity(probeSnapshots.count)
         var snapshotsByPID: [Int32: ProcessSnapshot] = [:]
-        snapshotsByPID.reserveCapacity(pids.count)
+        snapshotsByPID.reserveCapacity(probeSnapshots.count)
 
         var newCPUCache: [Int32: UInt64] = [:]
         var newRUsageCache: [Int32: (UInt64, UInt64)] = [:]
@@ -1549,12 +1570,37 @@ final class SystemMonitor: ObservableObject {
         var totalThreadCount = 0
         var totalOpenFilesCount = 0
 
-        for pid in pids where pid > 0 {
-            guard let info = processInfo(
-                pid: pid,
-                includeResourceUsage: shouldSampleProcessResourceUsage,
-                includeIcon: shouldLoadProcessIcons
-            ) else { continue }
+        for probe in probeSnapshots where probe.pid > 0 {
+            let pid = probe.pid
+            let info = ProcessSnapshot(
+                pid: probe.pid,
+                displayName: probe.displayName,
+                path: probe.path,
+                residentSize: probe.residentSize,
+                totalCPUTime: probe.totalCPUTime,
+                diskReadBytes: probe.diskReadBytes,
+                diskWriteBytes: probe.diskWriteBytes,
+                energyNanojoules: probe.energyNanojoules,
+                packageIdleWakeups: probe.packageIdleWakeups,
+                interruptWakeups: probe.interruptWakeups,
+                neuralFootprintBytes: probe.neuralFootprintBytes,
+                instructions: probe.instructions,
+                cycles: probe.cycles,
+                userPTime: probe.userPTime,
+                processCPUType: probe.processCPUType,
+                threadCount: probe.threadCount,
+                openFiles: probe.openFiles,
+                isApplication: probe.isApplication,
+                icon: shouldLoadProcessIcons ? iconForProcess(path: probe.path) : nil,
+                uid: probe.uid,
+                bsdStatus: probe.bsdStatus,
+                flags: probe.flags,
+                parentPID: probe.parentPID,
+                startSeconds: probe.startSeconds,
+                nice: probe.nice,
+                pageFaults: probe.pageFaults,
+                physFootprintBytes: probe.physFootprintBytes
+            )
             snapshotsByPID[pid] = info
             totalThreadCount += info.threadCount
             totalOpenFilesCount += info.openFiles
@@ -2635,7 +2681,7 @@ extension SystemMonitor {
     }
 
     func processCPUSeconds(pid: Int32) -> Double {
-        guard let snapshot = processInfo(pid: pid, includeResourceUsage: false, includeIcon: false) else { return 0 }
+        guard let snapshot = latestProcessProbeSnapshots.first(where: { $0.pid == pid }) else { return 0 }
         return Double(machTicksToNanoseconds(snapshot.totalCPUTime)) / 1_000_000_000.0
     }
 
@@ -4717,6 +4763,183 @@ extension Process {
 }
 
 private enum MonitorProbe {
+    struct ProcessProbeSnapshot: Sendable {
+        let pid: Int32
+        let displayName: String
+        let path: String
+        let residentSize: UInt64
+        let totalCPUTime: UInt64
+        let diskReadBytes: UInt64
+        let diskWriteBytes: UInt64
+        let energyNanojoules: UInt64
+        let packageIdleWakeups: UInt64
+        let interruptWakeups: UInt64
+        let neuralFootprintBytes: UInt64
+        let instructions: UInt64
+        let cycles: UInt64
+        let userPTime: UInt64
+        let processCPUType: cpu_type_t?
+        let threadCount: Int
+        let openFiles: Int
+        let isApplication: Bool
+        let uid: uid_t
+        let bsdStatus: UInt32
+        let flags: UInt32
+        let parentPID: Int32
+        let startSeconds: UInt64
+        let nice: Int32
+        let pageFaults: UInt64
+        let physFootprintBytes: UInt64
+    }
+
+    private struct ProcessStaticMetadata: Sendable {
+        let startSeconds: UInt64
+        let startMicroseconds: UInt64
+        let displayName: String
+        let path: String
+        let isApplication: Bool
+        let processCPUType: cpu_type_t?
+    }
+
+    private final class ProcessSnapshotSampler: @unchecked Sendable {
+        private let lock = NSLock()
+        private var metadataByPID: [Int32: ProcessStaticMetadata] = [:]
+
+        func snapshots(includeResourceUsage: Bool) -> [ProcessProbeSnapshot] {
+            lock.lock()
+            defer { lock.unlock() }
+
+            let pids = Self.listPIDs()
+            var activePIDs = Set<Int32>()
+            activePIDs.reserveCapacity(pids.count)
+            var result: [ProcessProbeSnapshot] = []
+            result.reserveCapacity(pids.count)
+
+            for pid in pids where pid > 0 {
+                activePIDs.insert(pid)
+                if let snapshot = processInfo(pid: pid, includeResourceUsage: includeResourceUsage) {
+                    result.append(snapshot)
+                }
+            }
+            metadataByPID = metadataByPID.filter { activePIDs.contains($0.key) }
+            return result
+        }
+
+        private static func listPIDs() -> [Int32] {
+            let estimatedCount = proc_listallpids(nil, 0)
+            guard estimatedCount > 0 else { return [] }
+            var buffer = Array(repeating: pid_t(0), count: Int(estimatedCount) + 64)
+            let listedCount = proc_listallpids(&buffer, Int32(buffer.count * MemoryLayout<pid_t>.size))
+            guard listedCount > 0 else { return [] }
+            return Array(buffer.prefix(Int(listedCount))).filter { $0 > 0 }
+        }
+
+        private func processInfo(pid: Int32, includeResourceUsage: Bool) -> ProcessProbeSnapshot? {
+            var taskInfo = proc_taskinfo()
+            let taskResult = proc_pidinfo(
+                pid, PROC_PIDTASKINFO, 0, &taskInfo, Int32(MemoryLayout<proc_taskinfo>.size)
+            )
+            guard taskResult == Int32(MemoryLayout<proc_taskinfo>.size) else { return nil }
+
+            var bsdInfo = proc_bsdinfo()
+            let bsdResult = proc_pidinfo(
+                pid, PROC_PIDTBSDINFO, 0, &bsdInfo, Int32(MemoryLayout<proc_bsdinfo>.size)
+            )
+            guard bsdResult == Int32(MemoryLayout<proc_bsdinfo>.size) else { return nil }
+
+            var usage = rusage_info_current()
+            let usageResult: Int32
+            if includeResourceUsage {
+                usageResult = withUnsafeMutablePointer(to: &usage) { pointer in
+                    pointer.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { rebound in
+                        proc_pid_rusage(pid, RUSAGE_INFO_CURRENT, rebound)
+                    }
+                }
+            } else {
+                usageResult = -1
+            }
+
+            let startSeconds = UInt64(bsdInfo.pbi_start_tvsec)
+            let startMicroseconds = UInt64(bsdInfo.pbi_start_tvusec)
+            let metadata: ProcessStaticMetadata
+            if let cached = metadataByPID[pid],
+               cached.startSeconds == startSeconds,
+               cached.startMicroseconds == startMicroseconds {
+                metadata = cached
+            } else {
+                var nameBuffer = Array(repeating: CChar(0), count: Int(MAXPATHLEN))
+                let named = proc_name(pid, &nameBuffer, UInt32(nameBuffer.count))
+                let displayName: String
+                if named > 0 {
+                    displayName = String(cString: nameBuffer)
+                } else {
+                    displayName = withUnsafePointer(to: &bsdInfo.pbi_name) { pointer in
+                        pointer.withMemoryRebound(to: CChar.self, capacity: 32) { String(cString: $0) }
+                    }
+                }
+
+                var pathBuffer = Array(repeating: CChar(0), count: 4 * Int(MAXPATHLEN))
+                let pathResult = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
+                let path = pathResult > 0 ? String(cString: pathBuffer) : ""
+
+                var archInfo = proc_archinfo()
+                let archResult = proc_pidinfo(
+                    pid, PROC_PIDARCHINFO, 0, &archInfo, Int32(MemoryLayout<proc_archinfo>.size)
+                )
+                let processCPUType: cpu_type_t? = archResult == Int32(MemoryLayout<proc_archinfo>.size)
+                    ? archInfo.p_cputype
+                    : nil
+                let isApplication = path.hasSuffix(".app")
+                    || path.contains("/Applications/")
+                    || path.contains("/System/Applications/")
+                metadata = ProcessStaticMetadata(
+                    startSeconds: startSeconds,
+                    startMicroseconds: startMicroseconds,
+                    displayName: displayName,
+                    path: path,
+                    isApplication: isApplication,
+                    processCPUType: processCPUType
+                )
+                metadataByPID[pid] = metadata
+            }
+
+            return ProcessProbeSnapshot(
+                pid: pid,
+                displayName: metadata.displayName,
+                path: metadata.path,
+                residentSize: taskInfo.pti_resident_size,
+                totalCPUTime: taskInfo.pti_total_user + taskInfo.pti_total_system,
+                diskReadBytes: usageResult == 0 ? usage.ri_diskio_bytesread : 0,
+                diskWriteBytes: usageResult == 0 ? usage.ri_diskio_byteswritten : 0,
+                energyNanojoules: usageResult == 0 ? usage.ri_energy_nj : 0,
+                packageIdleWakeups: usageResult == 0 ? usage.ri_pkg_idle_wkups : 0,
+                interruptWakeups: usageResult == 0 ? usage.ri_interrupt_wkups : 0,
+                neuralFootprintBytes: usageResult == 0 ? usage.ri_neural_footprint : 0,
+                instructions: usageResult == 0 ? usage.ri_instructions : 0,
+                cycles: usageResult == 0 ? usage.ri_cycles : 0,
+                userPTime: usageResult == 0 ? usage.ri_user_ptime : 0,
+                processCPUType: metadata.processCPUType,
+                threadCount: Int(taskInfo.pti_threadnum),
+                openFiles: Int(bsdInfo.pbi_nfiles),
+                isApplication: metadata.isApplication,
+                uid: bsdInfo.pbi_uid,
+                bsdStatus: bsdInfo.pbi_status,
+                flags: bsdInfo.pbi_flags,
+                parentPID: Int32(bsdInfo.pbi_ppid),
+                startSeconds: startSeconds,
+                nice: bsdInfo.pbi_nice,
+                pageFaults: UInt64(max(0, taskInfo.pti_faults)),
+                physFootprintBytes: usageResult == 0 ? usage.ri_phys_footprint : 0
+            )
+        }
+    }
+
+    private static let processSnapshotSampler = ProcessSnapshotSampler()
+
+    static func collectProcessSnapshots(includeResourceUsage: Bool) -> [ProcessProbeSnapshot] {
+        processSnapshotSampler.snapshots(includeResourceUsage: includeResourceUsage)
+    }
+
     private final class GPUProfilerCache: @unchecked Sendable {
         private struct Snapshot {
             let uptimeNanoseconds: UInt64
