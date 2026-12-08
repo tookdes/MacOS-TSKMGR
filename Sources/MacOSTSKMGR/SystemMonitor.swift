@@ -83,6 +83,7 @@ private struct SMCKeyData {
 
 final class SMCReader {
     private let connection: UInt32
+    private var keyInfoCache: [String: SMCKeyInfo] = [:]
 
     init?() {
         var iterator: io_iterator_t = 0
@@ -184,10 +185,13 @@ final class SMCReader {
     }
 
     private func keyInfo(for key: String) -> SMCKeyInfo? {
+        if let cached = keyInfoCache[key] { return cached }
         var request = SMCKeyData()
         request.key = parseKey(key)
         request.data8 = 9
-        return call(&request)?.keyInfo
+        guard let info = call(&request)?.keyInfo else { return nil }
+        keyInfoCache[key] = info
+        return info
     }
 
     private func readValue(for key: String) -> (String, [UInt8])? {
@@ -213,6 +217,23 @@ final class SMCReader {
         guard let output = call(&request) else { return nil }
         return fourCC(output.key)
     }
+}
+
+private func fixedHistoryShift(_ values: [Double], adding value: Double) -> [Double] {
+    var result = Array(repeating: 0.0, count: 60)
+    if values.count >= 59 {
+        let start = values.count - 59
+        for index in 0..<59 {
+            result[index] = values[start + index]
+        }
+    } else if !values.isEmpty {
+        let start = 59 - values.count
+        for index in values.indices {
+            result[start + index] = values[index]
+        }
+    }
+    result[59] = value
+    return result
 }
 
 private struct ANEIOReportChannelMetadata {
@@ -4361,15 +4382,7 @@ extension SystemMonitor {
     }
 
     func shifted(_ values: [Double], adding value: Double) -> [Double] {
-        var history = values
-        if history.isEmpty {
-            history = Array(repeating: 0, count: 60)
-        }
-        history.append(value)
-        if history.count > 60 {
-            history.removeFirst(history.count - 60)
-        }
-        return history
+        fixedHistoryShift(values, adding: value)
     }
 
     func percent(_ value: UInt64, _ total: UInt64) -> Double {
@@ -5902,15 +5915,7 @@ private enum MonitorProbe {
     }
 
     static func shifted(_ values: [Double], adding value: Double) -> [Double] {
-        var history = values
-        if history.isEmpty {
-            history = Array(repeating: 0, count: 60)
-        }
-        history.append(value)
-        if history.count > 60 {
-            history.removeFirst(history.count - 60)
-        }
-        return history
+        fixedHistoryShift(values, adding: value)
     }
 
     static func metalLabel(from raw: String) -> String {
