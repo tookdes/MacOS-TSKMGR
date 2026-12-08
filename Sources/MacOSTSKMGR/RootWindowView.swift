@@ -2183,11 +2183,12 @@ struct RootWindowView: View {
         let requiresAdmin = row.group == "system"
         Task {
             let result = await Task.detached(priority: .userInitiated) {
+                if requiresAdmin {
+                    return SafePrivilegedActions.runLaunchctlSequenceWithAdministratorPrivileges(commands)
+                }
                 for arguments in commands {
                     let commandResult: TaskRunResult
-                    if requiresAdmin {
-                        commandResult = SafePrivilegedActions.runLaunchctlWithAdministratorPrivileges(arguments)
-                    } else {
+                    do {
                         let process = Process()
                         process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
                         process.arguments = arguments
@@ -2195,11 +2196,7 @@ struct RootWindowView: View {
                         process.standardOutput = FileHandle.nullDevice
                         let errorPipe = Pipe()
                         process.standardError = errorPipe
-                        do {
-                            try process.run()
-                        } catch {
-                            return TaskRunResult.failure(error.localizedDescription)
-                        }
+                        try process.run()
                         let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
                         process.waitUntilExit()
                         if process.terminationStatus == 0 {
@@ -2209,6 +2206,8 @@ struct RootWindowView: View {
                                 .trimmingCharacters(in: .whitespacesAndNewlines)
                             commandResult = .failure(message?.isEmpty == false ? message! : "launchctl failed.")
                         }
+                    } catch {
+                        return TaskRunResult.failure(error.localizedDescription)
                     }
                     if case .failure = commandResult { return commandResult }
                 }
