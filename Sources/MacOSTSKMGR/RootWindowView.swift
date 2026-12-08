@@ -2082,8 +2082,8 @@ struct RootWindowView: View {
 
     private func validateProcessIdentity(pid: Int32, expectedStartSeconds: UInt64?) -> Bool {
         guard pid > 1 else { return false }
-        guard let expectedStartSeconds else { return monitor.startSeconds(for: pid) != nil }
-        guard let actualStartSeconds = monitor.startSeconds(for: pid) else { return false }
+        guard let actualStartSeconds = monitor.currentStartSeconds(for: pid) else { return false }
+        guard let expectedStartSeconds else { return true }
         return actualStartSeconds == expectedStartSeconds
     }
 
