@@ -228,7 +228,7 @@ struct StartupPageView: View {
                 if SafePrivilegedActions.isTrustedGlobalLaunchAgentPlist(path) {
                     return SafePrivilegedActions.toggleGlobalLaunchAgent(path: path, label: label, enable: enable)
                 }
-                return toggleUserStartupItem(path: path, label: label, enable: enable)
+                return Self.toggleUserStartupItem(path: path, label: label, enable: enable)
             }.value
             if succeeded {
                 monitor.refreshNow()
@@ -250,7 +250,7 @@ struct StartupPageView: View {
         return "gui/\(getuid())"
     }
 
-    private nonisolated func toggleUserStartupItem(path: String, label: String, enable: Bool) -> Bool {
+    private nonisolated static func toggleUserStartupItem(path: String, label: String, enable: Bool) -> Bool {
         let userAgents = ("~/Library/LaunchAgents" as NSString).expandingTildeInPath + "/"
         guard path.hasPrefix(userAgents) else { return false }
         let domain = "gui/\(getuid())/\(label)"
@@ -271,7 +271,7 @@ struct StartupPageView: View {
         return setDisabledFlagInPlist(path: path, disabled: !enable)
     }
 
-    private nonisolated func setDisabledFlagInPlist(path: String, disabled: Bool) -> Bool {
+    private nonisolated static func setDisabledFlagInPlist(path: String, disabled: Bool) -> Bool {
         guard let data = FileManager.default.contents(atPath: path),
               var plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any]
         else { return false }
