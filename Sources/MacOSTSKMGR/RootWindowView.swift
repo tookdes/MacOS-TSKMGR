@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Darwin
 
 enum PageInset {
     static let horizontal: CGFloat = 24
@@ -3453,12 +3454,12 @@ struct NetworkDetailsView: View {
     }
 }
 
-enum TaskRunResult {
+enum TaskRunResult: Sendable {
     case success
     case failure(String)
 }
 
-enum TaskTerminateResult {
+enum TaskTerminateResult: Sendable {
     case success
     case failure(String)
 }
