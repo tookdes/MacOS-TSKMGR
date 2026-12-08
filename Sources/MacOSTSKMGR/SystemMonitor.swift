@@ -731,7 +731,7 @@ final class SystemMonitor: ObservableObject {
         iconCache.removeAllObjects()
     }
 
-    @MainActor deinit {
+    deinit {
         timer?.invalidate()
         staticProbeTask?.cancel()
         processNetworkProbeTask?.cancel()
@@ -1138,12 +1138,6 @@ final class SystemMonitor: ObservableObject {
     private func scheduleProcessSnapshotProbe(includeResourceUsage: Bool) {
         guard !isStopping else { return }
         guard processSnapshotProbeTask == nil else { return }
-        guard latestProcessProbeSnapshots.isEmpty
-            || latestProcessProbeSnapshotsIncludeResourceUsage == includeResourceUsage
-            || includeResourceUsage
-        else {
-            return
-        }
 
         processSnapshotProbeTask = Task.detached(priority: .userInitiated) {
             let snapshots = MonitorProbe.collectProcessSnapshots(includeResourceUsage: includeResourceUsage)
@@ -4427,6 +4421,39 @@ private final class ProcessCaptureState: @unchecked Sendable {
     }
 }
 
+private final class ProcessCaptureState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+    private var exceededLimit = false
+
+    func append(_ chunk: Data, maxBytes: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !exceededLimit else { return false }
+        if data.count + chunk.count > maxBytes {
+            let remaining = max(0, maxBytes - data.count)
+            if remaining > 0 {
+                data.append(chunk.prefix(remaining))
+            }
+            exceededLimit = true
+            return false
+        }
+        data.append(chunk)
+        return true
+    }
+
+    func snapshot() -> (data: Data, exceededLimit: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (data, exceededLimit)
+    }
+}
+
+private final class SendableProcessBox: @unchecked Sendable {
+    let process: Process
+    init(_ process: Process) { self.process = process }
+}
+
 extension Process {
     static func runAndCapture(
         _ launchPath: String,
@@ -4435,6 +4462,7 @@ extension Process {
         timeout: TimeInterval = 15
     ) throws -> Data {
         let process = Process()
+        let processBox = SendableProcessBox(process)
         let pipe = Pipe()
         let state = ProcessCaptureState()
         let finished = DispatchSemaphore(value: 0)
@@ -4448,8 +4476,8 @@ extension Process {
         pipe.fileHandleForReading.readabilityHandler = { handle in
             let chunk = handle.availableData
             guard !chunk.isEmpty else { return }
-            if !state.append(chunk, maxBytes: maxBytes), process.isRunning {
-                process.terminate()
+            if !state.append(chunk, maxBytes: maxBytes), processBox.process.isRunning {
+                processBox.process.terminate()
             }
         }
         process.terminationHandler = { _ in finished.signal() }
@@ -4464,6 +4492,9 @@ extension Process {
         if finished.wait(timeout: .now() + timeout) == .timedOut {
             if process.isRunning { process.terminate() }
             _ = finished.wait(timeout: .now() + 1)
+            if process.isRunning {
+                process.interrupt()
+            }
             pipe.fileHandleForReading.readabilityHandler = nil
             throw NSError(
                 domain: "MacOSTSKMGR.Process",
