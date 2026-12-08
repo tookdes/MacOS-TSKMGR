@@ -2168,7 +2168,8 @@ struct RootWindowView: View {
     }
 
     private func stopService(_ row: ServiceRowData) {
-        runServiceLaunchctl(row, commands: [["kill", "SIGTERM", serviceTarget(for: row)]])
+        let target = serviceTarget(for: row)
+        runServiceLaunchctl(row, commands: [["disable", target], ["kill", "SIGTERM", target]])
     }
 
     private func restartService(_ row: ServiceRowData) {
