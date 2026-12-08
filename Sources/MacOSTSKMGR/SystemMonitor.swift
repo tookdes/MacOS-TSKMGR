@@ -4702,6 +4702,101 @@ extension Process {
 }
 
 private enum MonitorProbe {
+    private final class GPUProfilerCache: @unchecked Sendable {
+        private struct Snapshot {
+            let uptimeNanoseconds: UInt64
+            let items: [[String: Any]]
+        }
+
+        private let lock = NSLock()
+        private var snapshot: Snapshot?
+
+        func items(maxAge: TimeInterval = 60) -> [[String: Any]] {
+            let now = DispatchTime.now().uptimeNanoseconds
+            lock.lock()
+            if let snapshot,
+               Double(now &- snapshot.uptimeNanoseconds) / 1_000_000_000.0 < maxAge {
+                let items = snapshot.items
+                lock.unlock()
+                return items
+            }
+            let fallback = snapshot?.items ?? []
+            lock.unlock()
+
+            guard
+                let profilerData = try? Process.runAndCapture(
+                    "/usr/sbin/system_profiler",
+                    ["SPDisplaysDataType", "-json"],
+                    maxBytes: 2 * 1024 * 1024,
+                    timeout: 20
+                ),
+                let profilerJSON = try? JSONSerialization.jsonObject(with: profilerData) as? [String: Any],
+                let profilerItems = profilerJSON["SPDisplaysDataType"] as? [[String: Any]]
+            else {
+                return fallback
+            }
+
+            lock.lock()
+            snapshot = Snapshot(uptimeNanoseconds: now, items: profilerItems)
+            lock.unlock()
+            return profilerItems
+        }
+    }
+
+    private final class LaunchdPlistMetadataCache: @unchecked Sendable {
+        private struct Snapshot {
+            let uid: uid_t
+            let fingerprint: String
+            let metadata: [String: LaunchdPlistMetadataSnapshot]
+        }
+
+        private let lock = NSLock()
+        private var snapshot: Snapshot?
+
+        func metadata(
+            uid: uid_t,
+            directories: [String],
+            loader: () -> [String: LaunchdPlistMetadataSnapshot]
+        ) -> [String: LaunchdPlistMetadataSnapshot] {
+            let fingerprint = Self.fingerprint(for: directories)
+            lock.lock()
+            if let snapshot, snapshot.uid == uid, snapshot.fingerprint == fingerprint {
+                let metadata = snapshot.metadata
+                lock.unlock()
+                return metadata
+            }
+            lock.unlock()
+
+            let metadata = loader()
+            lock.lock()
+            snapshot = Snapshot(uid: uid, fingerprint: fingerprint, metadata: metadata)
+            lock.unlock()
+            return metadata
+        }
+
+        private static func fingerprint(for directories: [String]) -> String {
+            let fileManager = FileManager.default
+            var parts: [String] = []
+            for directory in directories {
+                guard let entries = try? fileManager.contentsOfDirectory(atPath: directory) else {
+                    parts.append("\(directory)|missing")
+                    continue
+                }
+                for entry in entries where entry.hasSuffix(".plist") {
+                    let path = (directory as NSString).appendingPathComponent(entry)
+                    let attributes = (try? fileManager.attributesOfItem(atPath: path)) ?? [:]
+                    let modified = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+                    let size = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
+                    parts.append("\(path)|\(modified)|\(size)")
+                }
+            }
+            return parts.sorted().joined(separator: "\n")
+        }
+    }
+
+    private static let gpuProfilerCache = GPUProfilerCache()
+    private static let launchdPlistMetadataCache = LaunchdPlistMetadataCache()
+
     struct StaticProbeSnapshot {
         let rootWholeDiskID: String?
         let hardwarePortMap: [String: String]
@@ -5326,11 +5421,14 @@ private enum MonitorProbe {
     }
 
     static func collectGPUStates(previous: [GPUState], language: AppLanguage, cpuArchitecture: CPUArchitecture) -> [GPUState] {
+        let profilerItems = gpuProfilerCache.items()
         guard
-            let profilerData = try? Process.runAndCapture("/usr/sbin/system_profiler", ["SPDisplaysDataType", "-json"]),
-            let profilerJSON = try? JSONSerialization.jsonObject(with: profilerData) as? [String: Any],
-            let profilerItems = profilerJSON["SPDisplaysDataType"] as? [[String: Any]],
-            let acceleratorData = try? Process.runAndCapture("/usr/sbin/ioreg", ["-r", "-d", "1", "-c", "IOAccelerator", "-a", "-l"]),
+            !profilerItems.isEmpty,
+            let acceleratorData = try? Process.runAndCapture(
+                "/usr/sbin/ioreg",
+                ["-r", "-d", "1", "-c", "IOAccelerator", "-a", "-l"],
+                maxBytes: 4 * 1024 * 1024
+            ),
             let acceleratorArray = try? PropertyListSerialization.propertyList(from: acceleratorData, options: [], format: nil) as? [[String: Any]]
         else {
             return previous
@@ -5728,6 +5826,15 @@ private enum MonitorProbe {
             ("~/Library/LaunchAgents" as NSString).expandingTildeInPath
         ]
 
+        return launchdPlistMetadataCache.metadata(uid: uid, directories: directories) {
+            loadLaunchdPlistMetadata(uid: uid, directories: directories)
+        }
+    }
+
+    private static func loadLaunchdPlistMetadata(
+        uid: uid_t,
+        directories: [String]
+    ) -> [String: LaunchdPlistMetadataSnapshot] {
         let fileManager = FileManager.default
         var result: [String: LaunchdPlistMetadataSnapshot] = [:]
 
