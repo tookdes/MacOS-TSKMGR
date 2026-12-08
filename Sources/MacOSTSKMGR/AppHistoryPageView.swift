@@ -38,6 +38,7 @@ struct AppHistoryPageView: View {
     @State private var selectedRowID: String?
     @State private var hoveredSortKey: AppHistorySortKey?
     @State private var confirmClearHistory = false
+    @State private var sortedRowsCache: [AppHistoryRowData] = []
 
     var body: some View {
         GeometryReader { proxy in
@@ -80,8 +81,8 @@ struct AppHistoryPageView: View {
                 .bottomDivider(AppTheme.strongSeparator(colorScheme))
 
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
-                        ForEach(Array(sortedRows.enumerated()), id: \.element.id) { index, row in
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(sortedRowsCache.enumerated()), id: \.element.id) { index, row in
                             HStack(spacing: 0) {
                                 historyNameRowCell(row, width: widths.name)
                                 historyRowCell(row.cpuTime, width: widths.cpuTime, alignLeading: false)
@@ -112,11 +113,15 @@ struct AppHistoryPageView: View {
             .padding(.top, 18)
             .padding(.leading, AppHistoryColumnLayout.insetLeading)
             .padding(.trailing, AppHistoryColumnLayout.insetTrailing)
+            .onAppear(perform: updateSortedRows)
+            .onChange(of: monitor.processRefreshTick) { _, _ in updateSortedRows() }
+            .onChange(of: sortKey) { _, _ in updateSortedRows() }
+            .onChange(of: ascending) { _, _ in updateSortedRows() }
         }
     }
 
-    private var sortedRows: [AppHistoryRowData] {
-        monitor.appHistoryRows.sorted { lhs, rhs in
+    private func updateSortedRows() {
+        sortedRowsCache = monitor.appHistoryRows.sorted { lhs, rhs in
             let ordered: Bool?
             switch sortKey {
             case .name:
