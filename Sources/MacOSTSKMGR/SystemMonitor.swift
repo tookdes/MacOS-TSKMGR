@@ -4476,14 +4476,20 @@ extension Process {
             if Task<Never, Never>.isCancelled {
                 if process.isRunning { process.terminate() }
                 _ = finished.wait(timeout: .now() + 1)
-                if process.isRunning { process.interrupt() }
+                if process.isRunning {
+                    Darwin.kill(process.processIdentifier, SIGKILL)
+                    process.waitUntilExit()
+                }
                 pipe.fileHandleForReading.readabilityHandler = nil
                 throw CancellationError()
             }
             if DispatchTime.now().uptimeNanoseconds >= deadlineUptime {
                 if process.isRunning { process.terminate() }
                 _ = finished.wait(timeout: .now() + 1)
-                if process.isRunning { process.interrupt() }
+                if process.isRunning {
+                    Darwin.kill(process.processIdentifier, SIGKILL)
+                    process.waitUntilExit()
+                }
                 pipe.fileHandleForReading.readabilityHandler = nil
                 throw NSError(
                     domain: "MacOSTSKMGR.Process",
