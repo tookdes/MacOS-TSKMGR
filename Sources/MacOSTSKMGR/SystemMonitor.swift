@@ -3231,6 +3231,14 @@ extension SystemMonitor {
         latestStartSecondsByPID[pid]
     }
 
+    func currentStartSeconds(for pid: Int32) -> UInt64? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        let result = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size)
+        guard result == size else { return nil }
+        return UInt64(info.pbi_start_tvsec)
+    }
+
     func selfProcessRow(pid: Int32) -> ProcessRowData? {
         latestSelfRowsByPID[pid]
     }
