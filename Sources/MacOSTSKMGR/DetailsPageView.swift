@@ -54,6 +54,7 @@ struct DetailsPageView: View {
     var filterText: String = ""
     @State private var sortKey: DetailsSortKey = .memory
     @State private var ascending = false
+    @State private var sortedRowsCache: [DetailProcessRowData] = []
 
     var body: some View {
         GeometryReader { proxy in
@@ -77,7 +78,7 @@ struct DetailsPageView: View {
 
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(Array(sortedRows.enumerated()), id: \.element.id) { index, row in
+                        ForEach(Array(sortedRowsCache.enumerated()), id: \.element.id) { index, row in
                             HStack(spacing: 0) {
                                 nameRowCell(row, width: widths.name)
                                 rowCell("\(row.pid)", width: widths.pid)
@@ -107,14 +108,19 @@ struct DetailsPageView: View {
             .padding(.top, 18)
             .padding(.leading, DetailsColumnLayout.insetLeading)
             .padding(.trailing, DetailsColumnLayout.insetTrailing)
+            .onAppear(perform: updateSortedRows)
+            .onChange(of: monitor.processRefreshTick) { _, _ in updateSortedRows() }
+            .onChange(of: sortKey) { _, _ in updateSortedRows() }
+            .onChange(of: ascending) { _, _ in updateSortedRows() }
+            .onChange(of: filterText) { _, _ in updateSortedRows() }
         }
     }
 
-    private var sortedRows: [DetailProcessRowData] {
+    private func updateSortedRows() {
         let filtered = monitor.detailProcessRows.filter { row in
             ProcessTablePresentation.matches(name: row.name, userName: row.userName, pid: row.pid, query: filterText)
         }
-        return filtered.sorted { lhs, rhs in
+        sortedRowsCache = filtered.sorted { lhs, rhs in
             let ordered: Bool?
             switch sortKey {
             case .name:
