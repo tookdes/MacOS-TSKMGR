@@ -4871,7 +4871,10 @@ private enum MonitorProbe {
                 let named = proc_name(pid, &nameBuffer, UInt32(nameBuffer.count))
                 let displayName: String
                 if named > 0 {
-                    displayName = String(cString: nameBuffer)
+                    displayName = nameBuffer.withUnsafeBufferPointer { buffer in
+                        guard let baseAddress = buffer.baseAddress else { return "" }
+                        return String(cString: baseAddress)
+                    }
                 } else {
                     displayName = withUnsafePointer(to: &bsdInfo.pbi_name) { pointer in
                         pointer.withMemoryRebound(to: CChar.self, capacity: 32) { String(cString: $0) }
@@ -4880,7 +4883,12 @@ private enum MonitorProbe {
 
                 var pathBuffer = Array(repeating: CChar(0), count: 4 * Int(MAXPATHLEN))
                 let pathResult = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
-                let path = pathResult > 0 ? String(cString: pathBuffer) : ""
+                let path = pathResult > 0
+                    ? pathBuffer.withUnsafeBufferPointer { buffer in
+                        guard let baseAddress = buffer.baseAddress else { return "" }
+                        return String(cString: baseAddress)
+                    }
+                    : ""
 
                 var archInfo = proc_archinfo()
                 let archResult = proc_pidinfo(
