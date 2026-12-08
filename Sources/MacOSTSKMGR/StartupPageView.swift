@@ -220,12 +220,20 @@ struct StartupPageView: View {
         let group = startupGroup(for: path)
         let enable = isDisabled(row)
 
-        if group == "system" {
-            toggleSystemStartupItem(path: path, label: label, enable: enable)
-        } else {
-            toggleUserStartupItem(path: path, label: label, enable: enable)
+        Task {
+            let succeeded = await Task.detached(priority: .userInitiated) {
+                if group == "system" {
+                    return SafePrivilegedActions.toggleSystemLaunchDaemon(path: path, label: label, enable: enable)
+                }
+                if SafePrivilegedActions.isTrustedGlobalLaunchAgentPlist(path) {
+                    return SafePrivilegedActions.toggleGlobalLaunchAgent(path: path, label: label, enable: enable)
+                }
+                return toggleUserStartupItem(path: path, label: label, enable: enable)
+            }.value
+            if succeeded {
+                monitor.refreshNow()
+            }
         }
-        monitor.refreshNow()
     }
 
     private func startupLabel(forPlistAt path: String) -> String? {
@@ -242,28 +250,40 @@ struct StartupPageView: View {
         return "gui/\(getuid())"
     }
 
-    private func toggleUserStartupItem(path: String, label: String, enable: Bool) {
+    private nonisolated func toggleUserStartupItem(path: String, label: String, enable: Bool) -> Bool {
+        let userAgents = ("~/Library/LaunchAgents" as NSString).expandingTildeInPath + "/"
+        guard path.hasPrefix(userAgents) else { return false }
         let domain = "gui/\(getuid())/\(label)"
         let command = enable ? ["enable", domain] : ["disable", domain]
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
         process.arguments = command
-        try? process.run()
-        process.waitUntilExit()
-        setDisabledFlagInPlist(path: path, disabled: !enable)
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+            process.waitUntilExit()
+        } catch {
+            return false
+        }
+        guard process.terminationStatus == 0 else { return false }
+        return setDisabledFlagInPlist(path: path, disabled: !enable)
     }
 
-    private func toggleSystemStartupItem(path: String, label: String, enable: Bool) {
-        _ = SafePrivilegedActions.toggleSystemLaunchDaemon(path: path, label: label, enable: enable)
-    }
-
-    private func setDisabledFlagInPlist(path: String, disabled: Bool) {
+    private nonisolated func setDisabledFlagInPlist(path: String, disabled: Bool) -> Bool {
         guard let data = FileManager.default.contents(atPath: path),
               var plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any]
-        else { return }
+        else { return false }
         plist["Disabled"] = disabled
-        if let updated = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0) {
-            try? updated.write(to: URL(fileURLWithPath: path))
+        guard let updated = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0) else {
+            return false
+        }
+        do {
+            try updated.write(to: URL(fileURLWithPath: path), options: .atomic)
+            return true
+        } catch {
+            return false
         }
     }
 
