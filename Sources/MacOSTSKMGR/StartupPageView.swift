@@ -1,4 +1,5 @@
 import SwiftUI
+import Darwin
 
 private enum StartupColumnLayout {
     static let insetLeading: CGFloat = 8
