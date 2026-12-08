@@ -2859,7 +2859,7 @@ struct CompactApplicationsView: View {
                 LazyVStack(spacing: 0) {
                     ForEach(rows) { row in
                         HStack(spacing: 10) {
-                            ProcessIconView(icon: row.icon)
+                            ProcessIconView(icon: row.icon, path: row.path)
                             Text(row.name)
                                 .font(.system(size: 14))
                                 .lineLimit(1)
