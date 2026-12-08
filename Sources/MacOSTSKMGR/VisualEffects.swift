@@ -57,6 +57,26 @@ struct LiquidGlassCardModifier: ViewModifier {
     }
 }
 
+private struct PointingHandCursorModifier: ViewModifier {
+    let active: Bool
+    @State private var isHovering = false
+
+    func body(content: Content) -> some View {
+        content
+            .onHover { hovering in
+                isHovering = hovering
+                (hovering && active ? NSCursor.pointingHand : NSCursor.arrow).set()
+            }
+            .onChange(of: active) { _, newValue in
+                guard isHovering else { return }
+                (newValue ? NSCursor.pointingHand : NSCursor.arrow).set()
+            }
+            .onDisappear {
+                if isHovering { NSCursor.arrow.set() }
+            }
+    }
+}
+
 extension View {
     func liquidGlassCard(
         cornerRadius: CGFloat = 18,
@@ -71,8 +91,13 @@ extension View {
         modifier(ThemeMenuPanelModifier())
     }
 
-    func interactiveHitTarget() -> some View {
+    func pointingHandCursor(_ active: Bool = true) -> some View {
+        modifier(PointingHandCursorModifier(active: active))
+    }
+
+    func interactiveHitTarget(_ active: Bool = true) -> some View {
         contentShape(Rectangle())
+            .pointingHandCursor(active)
     }
 
     // MARK: - Edge dividers (from macOS11+ branch: avoid repeating overlay+Rectangle boilerplate)
