@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// Privilege and Finder actions that pass untrusted strings as osascript argv,
 /// never by interpolating them into AppleScript or a shell command line.
