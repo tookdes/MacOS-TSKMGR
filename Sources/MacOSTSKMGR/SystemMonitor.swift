@@ -2826,10 +2826,7 @@ extension SystemMonitor {
     }
 
     func launchdGroupForStartupDirectory(_ directory: String) -> String {
-        if directory.contains("LaunchDaemons") {
-            return "system"
-        }
-        return "gui/\(getuid())"
+        MonitorProbe.launchdGroupForStartupDirectory(directory)
     }
 
     func directoryLabel(_ path: String) -> String {
@@ -2841,66 +2838,11 @@ extension SystemMonitor {
     }
 
     func launchdRuntimeEntries(uid: uid_t) -> [LaunchdRuntimeEntry] {
-        let systemEntries = parseLaunchctlPrintDomain("system", group: "system")
-        let guiEntries = parseLaunchctlPrintDomain("gui/\(uid)", group: "gui/\(uid)")
-        var merged: [String: LaunchdRuntimeEntry] = [:]
-
-        for entry in systemEntries + guiEntries {
-            guard shouldIncludeServiceLabel(entry.label) else { continue }
-            let key = serviceCompositeKey(label: entry.label, group: entry.group)
-            merged[key] = entry
-        }
-
-        return Array(merged.values)
+        MonitorProbe.launchdRuntimeEntries(uid: uid)
     }
 
     func parseLaunchctlPrintDomain(_ domain: String, group: String) -> [LaunchdRuntimeEntry] {
-        guard let data = try? Process.runAndCapture("/bin/launchctl", ["print", domain]),
-              let text = String(data: data, encoding: .utf8)
-        else {
-            return []
-        }
-
-        var result: [LaunchdRuntimeEntry] = []
-        var inServicesBlock = false
-
-        for line in text.components(separatedBy: .newlines) {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed == "services = {" {
-                inServicesBlock = true
-                continue
-            }
-            if inServicesBlock, trimmed == "}" {
-                break
-            }
-            guard inServicesBlock else { continue }
-
-            let parts = trimmed.split(whereSeparator: \.isWhitespace)
-            guard parts.count >= 3 else { continue }
-
-            let label = String(parts.last!)
-            guard shouldIncludeServiceLabel(label) else { continue }
-
-            let pidToken = String(parts[0])
-            let stateToken = String(parts[1])
-            let pid: Int32?
-            if let value = Int32(pidToken), value > 0 {
-                pid = value
-            } else {
-                pid = nil
-            }
-
-            result.append(
-                LaunchdRuntimeEntry(
-                    label: label,
-                    pid: pid,
-                    stateToken: stateToken,
-                    group: group
-                )
-            )
-        }
-
-        return result
+        MonitorProbe.parseLaunchctlPrintDomain(domain, group: group)
     }
 
     func launchdPlistMetadata(uid: uid_t) -> [String: LaunchdPlistMetadata] {
@@ -2953,67 +2895,27 @@ extension SystemMonitor {
     }
 
     func launchdGroup(forDirectory directory: String, uid: uid_t) -> String {
-        if directory.contains("LaunchDaemons") {
-            return "system"
-        }
-        return "gui/\(uid)"
+        MonitorProbe.launchdGroup(forDirectory: directory, uid: uid)
     }
 
     func serviceCompositeKey(label: String, group: String) -> String {
-        "\(group)|\(label)"
+        MonitorProbe.serviceCompositeKey(label: label, group: group)
     }
 
     func shouldIncludeServiceLabel(_ label: String) -> Bool {
-        guard !label.isEmpty else { return false }
-        if label.hasPrefix("application.") { return false }
-        if label.hasPrefix("com.apple.xpc.") { return false }
-        return true
+        MonitorProbe.shouldIncludeServiceLabel(label)
     }
 
     func serviceExecutableName(fromProgramPath program: String) -> String {
-        guard !program.isEmpty else { return "" }
-        if program.hasSuffix(".app") {
-            return URL(fileURLWithPath: program).deletingPathExtension().lastPathComponent
-        }
-
-        let nsPath = program as NSString
-        let range = nsPath.range(of: ".app/")
-        if range.location != NSNotFound, let swiftRange = Range(range, in: program) {
-            let appPath = String(program[..<swiftRange.upperBound]).dropLast()
-            let appName = URL(fileURLWithPath: String(appPath)).deletingPathExtension().lastPathComponent
-            if !appName.isEmpty {
-                return appName
-            }
-        }
-
-        return URL(fileURLWithPath: program).lastPathComponent
+        MonitorProbe.serviceExecutableName(fromProgramPath: program)
     }
 
     func serviceNameFallback(label: String) -> String {
-        let parts = label.split(separator: ".")
-        if let last = parts.last, !last.isEmpty {
-            return String(last)
-        }
-        return label
+        MonitorProbe.serviceNameFallback(label: label)
     }
 
     func serviceDescriptionText(label: String, program: String, plist: [String: Any]) -> String {
-        if let bundleName = plist["CFBundleDisplayName"] as? String, !bundleName.isEmpty {
-            return bundleName
-        }
-        if let bundleName = plist["CFBundleName"] as? String, !bundleName.isEmpty {
-            return bundleName
-        }
-        if !program.isEmpty {
-            let executable = serviceExecutableName(fromProgramPath: program)
-            if !executable.isEmpty {
-                return "\(label) (\(executable))"
-            }
-        }
-        if let machServices = plist["MachServices"] as? [String: Any], !machServices.isEmpty {
-            return "\(label) (Mach Service)"
-        }
-        return label
+        MonitorProbe.serviceDescriptionText(label: label, program: program, plist: plist)
     }
 
     func serviceStatusText(pid: Int32?, stateToken: String, disabled: Bool) -> String {
@@ -3025,22 +2927,7 @@ extension SystemMonitor {
     }
 
     func currentNeuralUsageTotals() -> NeuralUsageTotals {
-        let pids = listPIDs()
-        var total: UInt64 = 0
-        var peak: UInt64 = 0
-        for pid in pids where pid > 0 {
-            var usage = rusage_info_current()
-            let usageResult = withUnsafeMutablePointer(to: &usage) { pointer in
-                pointer.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { rebound in
-                    proc_pid_rusage(pid, RUSAGE_INFO_CURRENT, rebound)
-                }
-            }
-            if usageResult == 0 {
-                total += usage.ri_neural_footprint
-                peak = max(peak, usage.ri_interval_max_neural_footprint)
-            }
-        }
-        return NeuralUsageTotals(currentBytes: total, intervalPeakBytes: peak)
+        MonitorProbe.currentNeuralUsageTotals()
     }
 
     func collectThermalSnapshot() -> ThermalSnapshot {
@@ -3286,12 +3173,7 @@ extension SystemMonitor {
     }
 
     func extractFirstMatch(in text: String, pattern: String) -> String? {
-        guard let regex = RegexCache.shared.expression(for: pattern) else { return nil }
-        let range = NSRange(text.startIndex..., in: text)
-        guard let match = regex.firstMatch(in: text, range: range),
-              let captureRange = Range(match.range(at: 1), in: text)
-        else { return nil }
-        return String(text[captureRange])
+        MonitorProbe.extractFirstMatch(in: text, pattern: pattern)
     }
 
     func frontWindowApplications() -> [NSRunningApplication] {
@@ -3794,16 +3676,7 @@ extension SystemMonitor {
     }
 
     func metalLabel(from raw: String) -> String {
-        switch raw {
-        case "spdisplays_metal4":
-            return "Metal 4"
-        case "spdisplays_metal3":
-            return "Metal 3"
-        case "spdisplays_metal2":
-            return "Metal 2"
-        default:
-            return raw.isEmpty ? "Metal" : raw
-        }
+        MonitorProbe.metalLabel(from: raw)
     }
 
     func diskMetadata() -> [DiskMeta] {
@@ -3900,44 +3773,12 @@ extension SystemMonitor {
         service: io_registry_entry_t,
         media: io_registry_entry_t
     ) -> String {
-        let registryHints = registryHintStrings(for: service) + registryHintStrings(for: media)
-
-        if let info = diskutilInfo(deviceIdentifier: deviceIdentifier) {
-            let isInternal = (info["Internal"] as? Bool) ?? false
-            let removableExternal = (info["RemovableMediaOrExternalDevice"] as? Bool) ?? false
-            let removableMedia = (info["RemovableMedia"] as? Bool) ?? false
-            let ejectable = (info["Ejectable"] as? Bool) ?? false
-            let busProtocol = (info["BusProtocol"] as? String) ?? ""
-            let deviceTreePath = (info["DeviceTreePath"] as? String) ?? ""
-            let solidState = (info["SolidState"] as? Bool) ?? model.localizedCaseInsensitiveContains("SSD")
-
-            if !isInternal || removableExternal || removableMedia || ejectable {
-                return "Removable"
-            }
-
-            return normalizedInternalDiskInterface(
-                busProtocol: busProtocol,
-                deviceTreePath: deviceTreePath,
-                solidState: solidState,
-                registryHints: registryHints
-            )
-        }
-
-        let removable = (mediaProps["Removable"] as? Bool) ?? false || ((mediaProps["Ejectable"] as? Bool) ?? false)
-        if removable {
-            return "Removable"
-        }
-
-        if isLikelyExternalDisk(registryHints: registryHints) {
-            return "Removable"
-        }
-
-        return normalizedInternalDiskInterface(
-            busProtocol: "",
-            deviceTreePath: "",
-            solidState: model.localizedCaseInsensitiveContains("SSD"),
-            registryHints: registryHints,
-            fallbackLabel: "Unknown"
+        MonitorProbe.resolveDiskKind(
+            deviceIdentifier: deviceIdentifier,
+            mediaProps: mediaProps,
+            model: model,
+            service: service,
+            media: media
         )
     }
 
@@ -3966,10 +3807,7 @@ extension SystemMonitor {
     }
 
     private func diskutilInfo(deviceIdentifier: String) -> [String: Any]? {
-        guard let data = try? Process.runAndCapture("/usr/sbin/diskutil", ["info", "-plist", "/dev/\(deviceIdentifier)"]) else {
-            return nil
-        }
-        return (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any]
+        MonitorProbe.diskutilInfo(deviceIdentifier: deviceIdentifier)
     }
 
     private func probeDetailedDiskMetadata(forDiskID diskID: String) -> DiskDetailMetadata? {
@@ -4025,54 +3863,17 @@ extension SystemMonitor {
         registryHints: [String],
         fallbackLabel: String = "Internal"
     ) -> String {
-        let lowerBus = busProtocol.lowercased()
-        let lowerTreePath = deviceTreePath.lowercased()
-        let lowerHints = registryHints.joined(separator: " ").lowercased()
-        let combinedHints = [lowerBus, lowerTreePath, lowerHints]
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
-
-        if combinedHints.contains("ionvmefamily")
-            || combinedHints.contains("nvmexpress")
-            || combinedHints.contains("ioembeddednvmeblockdevice")
-            || combinedHints.contains("appleembeddednvmetemperaturesensor")
-            || combinedHints.contains("nvme")
-            || combinedHints.contains("appleans")
-            || combinedHints.contains("apple fabric")
-        {
-            return "NVMe"
-        }
-        if solidState && (combinedHints.contains("pci") || combinedHints.contains("pcie")) {
-            return "NVMe"
-        }
-        if combinedHints.contains("sata")
-            || combinedHints.contains("ata")
-            || combinedHints.contains("ahci")
-        {
-            return "SATA"
-        }
-        if combinedHints.contains("ide") {
-            return "IDE"
-        }
-        return busProtocol.isEmpty ? fallbackLabel : busProtocol
+        MonitorProbe.normalizedInternalDiskInterface(
+            busProtocol: busProtocol,
+            deviceTreePath: deviceTreePath,
+            solidState: solidState,
+            registryHints: registryHints,
+            fallbackLabel: fallbackLabel
+        )
     }
 
     private func isLikelyExternalDisk(registryHints: [String]) -> Bool {
-        let combinedHints = registryHints.joined(separator: " ").lowercased()
-        let externalMarkers = [
-            "external",
-            "usb",
-            "thunderbolt",
-            "firewire",
-            "sdxc",
-            "sd card",
-            "card reader",
-            "cardreader",
-            "mass storage",
-            "removable",
-            "portable"
-        ]
-        return externalMarkers.contains { combinedHints.contains($0) }
+        MonitorProbe.isLikelyExternalDisk(registryHints: registryHints)
     }
 
     /// Disk Utility "磁盘映像" / virtual disk-image media (and APFS containers stacked on them).
@@ -4239,92 +4040,19 @@ extension SystemMonitor {
     }
 
     private func registryHintStrings(for entry: io_registry_entry_t, maxDepth: Int = 8) -> [String] {
-        var hints: [String] = []
-        var current = entry
-        var depth = 0
-        var releaseCurrent = false
-
-        while current != 0, depth < maxDepth {
-            hints.append(ioRegistryName(current))
-            appendRegistryHintProperties(from: current, into: &hints)
-
-            var parent: io_registry_entry_t = 0
-            guard IORegistryEntryGetParentEntry(current, kIOServicePlane, &parent) == KERN_SUCCESS, parent != 0 else {
-                break
-            }
-
-            if releaseCurrent {
-                IOObjectRelease(current)
-            }
-            current = parent
-            releaseCurrent = true
-            depth += 1
-        }
-
-        if releaseCurrent, current != 0 {
-            IOObjectRelease(current)
-        }
-
-        return hints
+        MonitorProbe.registryHintStrings(for: entry, maxDepth: maxDepth)
     }
 
     private func appendRegistryHintProperties(from entry: io_registry_entry_t, into hints: inout [String]) {
-        let properties = registryProperties(entry)
-        let stringKeys = [
-            "IOClass",
-            "CFBundleIdentifier",
-            "Physical Interconnect",
-            "Physical Interconnect Location",
-            "device-type",
-            "Protocol",
-            "Model Number",
-            "MediaName"
-        ]
-
-        for key in stringKeys {
-            if let value = properties[key] as? String, !value.isEmpty {
-                hints.append(value)
-            }
-        }
-
-        if let protocolCharacteristics = properties["Protocol Characteristics"] as? [String: Any] {
-            if let interconnect = protocolCharacteristics["Physical Interconnect"] as? String, !interconnect.isEmpty {
-                hints.append(interconnect)
-            }
-            if let location = protocolCharacteristics["Physical Interconnect Location"] as? String, !location.isEmpty {
-                hints.append(location)
-            }
-        }
+        MonitorProbe.appendRegistryHintProperties(from: entry, into: &hints)
     }
 
     func wholeMediaChild(of service: io_registry_entry_t) -> io_registry_entry_t? {
-        var iterator: io_iterator_t = 0
-        guard IORegistryEntryGetChildIterator(service, kIOServicePlane, &iterator) == KERN_SUCCESS else {
-            return nil
-        }
-        defer { IOObjectRelease(iterator) }
-
-        while true {
-            let child = IOIteratorNext(iterator)
-            if child == 0 { break }
-            let props = registryProperties(child)
-            if let bsd = props["BSD Name"] as? String, !bsd.isEmpty, (props["Whole"] as? Bool) == true {
-                return child
-            }
-            IOObjectRelease(child)
-        }
-
-        return nil
+        MonitorProbe.wholeMediaChild(of: service)
     }
 
     func registryProperties(_ entry: io_registry_entry_t) -> [String: Any] {
-        var properties: Unmanaged<CFMutableDictionary>?
-        guard IORegistryEntryCreateCFProperties(entry, &properties, kCFAllocatorDefault, 0) == KERN_SUCCESS,
-              let dictionary = properties?.takeRetainedValue() as? [String: Any]
-        else {
-            return [:]
-        }
-        return dictionary
+        MonitorProbe.registryProperties(entry)
     }
 
     func registryPropertyDictionary(_ entry: io_registry_entry_t, key: String) -> [String: Any]? {
@@ -4370,76 +4098,15 @@ extension SystemMonitor {
     }
 
     func loadHardwarePortMap() -> [String: String] {
-        guard let data = try? Process.runAndCapture("/usr/sbin/networksetup", ["-listallhardwareports"]),
-              let text = String(data: data, encoding: .utf8)
-        else {
-            return [:]
-        }
-
-        var result: [String: String] = [:]
-        var currentPort: String?
-
-        for line in text.components(separatedBy: .newlines) {
-            if line.hasPrefix("Hardware Port:") {
-                currentPort = line.replacingOccurrences(of: "Hardware Port:", with: "").trimmingCharacters(in: .whitespaces)
-            } else if line.hasPrefix("Device:"), let currentPort {
-                let device = line.replacingOccurrences(of: "Device:", with: "").trimmingCharacters(in: .whitespaces)
-                if !device.isEmpty {
-                    result[device] = currentPort
-                }
-            }
-        }
-
-        return result
+        MonitorProbe.loadHardwarePortMap()
     }
 
     func mountedDiskInfoByWholeDisk() -> [String: (availableBytes: UInt64, label: String)] {
-        let manager = FileManager.default
-        let keys: Set<URLResourceKey> = [.volumeLocalizedNameKey, .volumeNameKey, .volumeAvailableCapacityKey]
-        let urls = manager.mountedVolumeURLs(includingResourceValuesForKeys: Array(keys), options: [.skipHiddenVolumes]) ?? []
-        var result: [String: (availableBytes: UInt64, label: String)] = [:]
-
-        for url in urls {
-            var stats = statfs()
-            guard statfs(url.path, &stats) == 0 else { continue }
-            let source = withUnsafePointer(to: &stats.f_mntfromname) {
-                $0.withMemoryRebound(to: CChar.self, capacity: Int(MNAMELEN)) { pointer in
-                    String(cString: pointer)
-                }
-            }
-            guard let wholeDisk = wholeDiskIdentifier(fromDevicePath: source) else { continue }
-
-            let values = try? url.resourceValues(forKeys: keys)
-            let label = values?.volumeLocalizedName ?? values?.volumeName ?? url.lastPathComponent
-            let available = UInt64(values?.volumeAvailableCapacity ?? 0)
-
-            if var existing = result[wholeDisk] {
-                existing.availableBytes += available
-                if existing.label == wholeDisk {
-                    existing.label = label
-                }
-                result[wholeDisk] = existing
-            } else {
-                result[wholeDisk] = (available, label)
-            }
-        }
-
-        return result
+        MonitorProbe.mountedDiskInfoByWholeDisk()
     }
 
     func wholeDiskIdentifier(fromDevicePath devicePath: String) -> String? {
-        guard devicePath.hasPrefix("/dev/disk") else { return nil }
-        let raw = String(devicePath.dropFirst("/dev/".count))
-        let prefix = "disk"
-        guard raw.hasPrefix(prefix) else { return nil }
-
-        var result = prefix
-        var index = raw.index(raw.startIndex, offsetBy: prefix.count)
-        while index < raw.endIndex, raw[index].isNumber {
-            result.append(raw[index])
-            index = raw.index(after: index)
-        }
-        return result.count > prefix.count ? result : raw
+        MonitorProbe.wholeDiskIdentifier(fromDevicePath: devicePath)
     }
 
     func swapUsageBytes() -> UInt64 {
@@ -4459,14 +4126,11 @@ extension SystemMonitor {
     }
 
     func sysctlInt(_ name: String) -> UInt64? {
-        var value: UInt64 = 0
-        var size = MemoryLayout<UInt64>.size
-        guard sysctlbyname(name, &value, &size, nil, 0) == 0 else { return nil }
-        return value
+        MonitorProbe.sysctlInt(name)
     }
 
     func shifted(_ values: [Double], adding value: Double) -> [Double] {
-        fixedHistoryShift(values, adding: value)
+        MonitorProbe.shifted(values, adding: value)
     }
 
     func percent(_ value: UInt64, _ total: UInt64) -> Double {
