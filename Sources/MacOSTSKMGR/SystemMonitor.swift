@@ -4465,18 +4465,32 @@ extension Process {
             throw error
         }
 
-        if finished.wait(timeout: .now() + timeout) == .timedOut {
-            if process.isRunning { process.terminate() }
-            _ = finished.wait(timeout: .now() + 1)
-            if process.isRunning {
-                process.interrupt()
+        let deadlineUptime = DispatchTime.now().uptimeNanoseconds
+            &+ UInt64(max(timeout, 0.1) * 1_000_000_000.0)
+        var finishedNormally = false
+        while !finishedNormally {
+            if finished.wait(timeout: .now() + .milliseconds(100)) == .success {
+                finishedNormally = true
+                break
             }
-            pipe.fileHandleForReading.readabilityHandler = nil
-            throw NSError(
-                domain: "MacOSTSKMGR.Process",
-                code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Process timed out."]
-            )
+            if Task<Never, Never>.isCancelled {
+                if process.isRunning { process.terminate() }
+                _ = finished.wait(timeout: .now() + 1)
+                if process.isRunning { process.interrupt() }
+                pipe.fileHandleForReading.readabilityHandler = nil
+                throw CancellationError()
+            }
+            if DispatchTime.now().uptimeNanoseconds >= deadlineUptime {
+                if process.isRunning { process.terminate() }
+                _ = finished.wait(timeout: .now() + 1)
+                if process.isRunning { process.interrupt() }
+                pipe.fileHandleForReading.readabilityHandler = nil
+                throw NSError(
+                    domain: "MacOSTSKMGR.Process",
+                    code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "Process timed out."]
+                )
+            }
         }
 
         process.waitUntilExit()
