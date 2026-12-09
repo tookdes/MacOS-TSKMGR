@@ -1565,7 +1565,6 @@ final class SystemMonitor: ObservableObject {
 
         let total = ProcessInfo.processInfo.physicalMemory
         let free = UInt64(stats.free_count) * pageSize
-        let speculative = UInt64(stats.speculative_count) * pageSize
         let wired = UInt64(stats.wire_count) * pageSize
         let compressed = UInt64(stats.compressor_page_count) * pageSize
         let purgeable = UInt64(stats.purgeable_count) * pageSize
@@ -1575,9 +1574,10 @@ final class SystemMonitor: ObservableObject {
         // Activity Monitor's memory categories track anonymous and file-backed
         // pages more closely than active/inactive lists. Using active/inactive
         // overstates cache and understates app memory on modern macOS.
-        let appMemory = anonymous > purgeable ? anonymous - purgeable : anonymous
+        let appMemory = anonymous > purgeable ? anonymous - purgeable : 0
         let cached = fileBacked + purgeable
-        let available = free + speculative + cached
+        // XNU already includes speculative pages in vm_statistics64.free_count.
+        let available = free + cached
         let used = min(total, appMemory + wired + compressed)
 
         memory.totalBytes = total
