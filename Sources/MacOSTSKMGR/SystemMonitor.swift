@@ -1121,10 +1121,10 @@ final class SystemMonitor: ObservableObject {
         if shouldRefreshProcessNetworkTotals {
             scheduleProcessNetworkProbe(ifNeededAt: now)
         }
-        if activeTab == .startup || startupRows.isEmpty {
+        if activeTab == .startup || lastStartupRefreshDate == .distantPast {
             scheduleStartupRefresh(ifNeededAt: now)
         }
-        if activeTab == .services || serviceRows.isEmpty {
+        if activeTab == .services || lastServicesRefreshDate == .distantPast {
             scheduleServicesRefresh(ifNeededAt: now)
         }
     }
@@ -1344,7 +1344,7 @@ final class SystemMonitor: ObservableObject {
     private func scheduleStartupRefresh(ifNeededAt now: Date, force: Bool = false) {
         guard !isStopping else { return }
         guard startupProbeTask == nil else { return }
-        guard force || startupRows.isEmpty || now.timeIntervalSince(lastStartupRefreshDate) >= 30 else { return }
+        guard force || now.timeIntervalSince(lastStartupRefreshDate) >= 30 else { return }
 
         lastStartupRefreshDate = now
         let language = language
@@ -1374,7 +1374,7 @@ final class SystemMonitor: ObservableObject {
     private func scheduleServicesRefresh(ifNeededAt now: Date, force: Bool = false) {
         guard !isStopping else { return }
         guard servicesProbeTask == nil else { return }
-        guard force || serviceRows.isEmpty || now.timeIntervalSince(lastServicesRefreshDate) >= 5 else { return }
+        guard force || now.timeIntervalSince(lastServicesRefreshDate) >= 5 else { return }
 
         lastServicesRefreshDate = now
         servicesProbeTask = Task.detached(priority: .utility) {
@@ -5607,12 +5607,12 @@ private enum MonitorProbe {
         ]
 
         var rows: [StartupRowSnapshot] = []
-        if let loginItemNames = try? Process.runAndCapture("/usr/bin/osascript", ["-e", "tell application \"System Events\" to get the name of every login item"]),
-           let namesString = String(data: loginItemNames, encoding: .utf8)?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !namesString.isEmpty
+        // osascript normally prints lists separated by commas, which are also
+        // valid in an application's name. Transfer a structured list instead.
+        let loginItemQuery = #"JSON.stringify(Application("System Events").loginItems.name())"#
+        if let data = try? Process.runAndCapture("/usr/bin/osascript", ["-l", "JavaScript", "-e", loginItemQuery]),
+           let names = try? JSONDecoder().decode([String].self, from: data)
         {
-            let names = namesString.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             rows.append(contentsOf: names.map {
                 StartupRowSnapshot(
                     id: "login-\($0)",
