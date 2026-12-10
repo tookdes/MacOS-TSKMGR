@@ -5609,7 +5609,10 @@ private enum MonitorProbe {
         var rows: [StartupRowSnapshot] = []
         // osascript normally prints lists separated by commas, which are also
         // valid in an application's name. Transfer a structured list instead.
-        let loginItemQuery = #"JSON.stringify(Application("System Events").loginItems.name())"#
+        let loginItemQuery = #"""
+            const names = Application("System Events").loginItems.name();
+            JSON.stringify(names.filter(name => typeof name === "string" && name.trim().length > 0))
+            """#
         if let data = try? Process.runAndCapture("/usr/bin/osascript", ["-l", "JavaScript", "-e", loginItemQuery]),
            let names = try? JSONDecoder().decode([String].self, from: data)
         {
